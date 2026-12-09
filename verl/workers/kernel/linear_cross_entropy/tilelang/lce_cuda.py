@@ -15,6 +15,49 @@ import tilelang
 import tilelang.language as T
 
 
+def _on_rocm() -> bool:
+    try:
+        import torch
+
+        return torch.version.hip is not None
+    except Exception:  # pragma: no cover - torch is always present in practice
+        return False
+
+
+# The "sm90" kernels are also the path taken on AMD CDNA3 (gfx942 reports capability (9, 4)).
+# On ROCm, 16 waves per 128x128 tile (1024 threads), K-packed MFMA operands (k_pack=2) and a
+# wider rasterization panel roughly double the GEMM throughput of these kernels. CUDA keeps the
+# original Hopper configuration.
+_ROCM = _on_rocm()
+_SM90_NUM_THREADS = 1024 if _ROCM else 256
+_SM90_K_PACK = 2 if _ROCM else 1
+_SM90_SWIZZLE_PANEL = 16 if _ROCM else 8
+# Forward mainloop (one 128-wide vocab tile per CTA, ~1000 vocab tiles): 8 waves per tile and a
+# 24-row rasterization panel measured best on MI300A (gfx942, 228 CUs).
+_SM90_FWD_NUM_THREADS = 512 if _ROCM else 256
+_SM90_FWD_SWIZZLE_PANEL = 24 if _ROCM else 8
+
+
+def _sm90_dlogits_swizzle_panel(num_vocab_tiles: int) -> int:
+    """Rasterization panel (in vocab tiles) for the dlogits kernel.
+
+    gfx942 dispatches consecutive workgroups round-robin over its XCDs (6 on MI300A, 8 on
+    MI300X), each with a private L2. A panel that is a multiple of the XCD count pins every XCD
+    to a fixed subset of the chunk's vocab tiles, so each XCD's L2 only streams 1/#XCD of the
+    weight chunk. Measured on MI300A (M=65536, H=5120): chunk 6144 (48 tiles) 13.7 -> 12.5 ms
+    with panel 48; chunk 4096 (32 tiles) 9.05 -> 8.73 ms with panel 24.
+    """
+    if not _ROCM:
+        return _SM90_SWIZZLE_PANEL
+    if num_vocab_tiles % 24 == 0 and num_vocab_tiles <= 48:
+        return num_vocab_tiles
+    if 36 <= num_vocab_tiles < 48:
+        # e.g. chunk 5760 (45 tiles): panel 42 measured 11.9-12.0 ms vs 12.2-12.3 ms with 24;
+        # panels that are not a multiple of 6 (40, 44, 45) are 10% slower.
+        return num_vocab_tiles // 6 * 6
+    return 24
+
+
 @tilelang.jit
 def linear_cross_entropy_fwd_target_logits(
     N: int,
@@ -256,10 +299,12 @@ def linear_cross_entropy_fwd_mainloop_sm90(
     BLOCK_N=128,
     BLOCK_K=64,
     VOCAB_PER_CTA=128,
-    num_threads=256,
+    num_threads=_SM90_FWD_NUM_THREADS,
     num_stages=3,
     HAS_BIAS: bool = False,
     HAS_SOFTCAP: bool = False,
+    swizzle_panel=_SM90_FWD_SWIZZLE_PANEL,
+    k_pack=_SM90_K_PACK,
 ):
     """Hopper SM90 warp-specialized TMA + WGMMA forward mainloop (single vocab tile per CTA)."""
     assert VOCAB_PER_CTA == BLOCK_N
@@ -291,14 +336,14 @@ def linear_cross_entropy_fwd_mainloop_sm90(
             tile_sum = T.alloc_fragment([BLOCK_M], T.float32)
             tile_weighted_sum = T.alloc_fragment([BLOCK_M], T.float32)
 
-            T.use_swizzle(8)
+            T.use_swizzle(swizzle_panel)
             vocab_offset = by * BLOCK_N
             T.clear(logits)
 
             for k_tile in T.Pipelined(T.ceildiv(K, BLOCK_K), num_stages=num_stages):
                 T.copy(hidden[bx * BLOCK_M, k_tile * BLOCK_K], hidden_shared)
                 T.copy(weight[vocab_offset, k_tile * BLOCK_K], weight_shared)
-                T.gemm(hidden_shared, weight_shared, logits, transpose_B=True)
+                T.gemm(hidden_shared, weight_shared, logits, transpose_B=True, k_pack=k_pack)
 
             if HAS_BIAS:
                 for j in T.Parallel(BLOCK_N):
@@ -1008,13 +1053,24 @@ def linear_cross_entropy_bwd_dlogits_sm90(
     BLOCK_M=128,
     BLOCK_N=128,
     BLOCK_K=64,
-    num_threads=256,
+    num_threads=_SM90_NUM_THREADS,
     num_stages=3,
     HAS_BIAS: bool = False,
     HAS_SOFTCAP: bool = False,
+    swizzle_panel=None,
+    swizzle_order="row",
+    k_pack=_SM90_K_PACK,
+    gemm_policy=None,
+    skip_oob_tiles=True,
 ):
     """Hopper SM90 TMA + WGMMA backward dlogits kernel."""
+    if gemm_policy is None:
+        gemm_policy = T.GemmWarpPolicy.Square
+    elif isinstance(gemm_policy, str):
+        gemm_policy = getattr(T.GemmWarpPolicy, gemm_policy)
     assert VOCAB_CHUNK % BLOCK_N == 0
+    if swizzle_panel is None:
+        swizzle_panel = _sm90_dlogits_swizzle_panel(VOCAB_CHUNK // BLOCK_N)
     M = T.dynamic("M")
     lanes_per_row = num_threads // BLOCK_M
     topk_iters = (topk + lanes_per_row - 1) // lanes_per_row
@@ -1052,49 +1108,50 @@ def linear_cross_entropy_bwd_dlogits_sm90(
                 dlogits_fp32_s = T.alloc_shared([BLOCK_M, BLOCK_N], T.float32)
             dlogits_s = T.alloc_shared([BLOCK_M, BLOCK_N], dtype)
 
-            lse_s = T.alloc_shared([BLOCK_M], T.float32)
-            mean_s = T.alloc_shared([BLOCK_M], T.float32)
-            grad_ent_s = T.alloc_shared([BLOCK_M], T.float32)
-            grad_lp_sum_s = T.alloc_shared([BLOCK_M], T.float32)
+            # Per-row scalars are staged in LDS only on the large-topk path. On the small-topk
+            # path they are read straight from global memory inside the epilogue so the kernel's
+            # LDS footprint stays at 32 KB (GEMM tiles / dlogits_s aliased), which lets two
+            # workgroups share a 64 KB gfx942 CU instead of one.
+            if not use_small_k and HAS_LOGPROBS_GRAD:
+                lse_s = T.alloc_shared([BLOCK_M], T.float32)
+                mean_s = T.alloc_shared([BLOCK_M], T.float32)
+                grad_ent_s = T.alloc_shared([BLOCK_M], T.float32)
+                grad_lp_sum_s = T.alloc_shared([BLOCK_M], T.float32)
             if HAS_BIAS:
                 bias_s = T.alloc_shared([BLOCK_N], T.float32)
-            if use_small_k and HAS_LOGPROBS_GRAD:
-                label_col_s = T.alloc_shared([BLOCK_M, topk], T.int64)
-                grad_lp_s = T.alloc_shared([BLOCK_M, topk], T.float32)
 
-            T.use_swizzle(8)
+            T.use_swizzle(swizzle_panel, order=swizzle_order)
             local_vocab_offset = vocab_offset + by * BLOCK_N
             tile_global_vocab = vocab_start + local_vocab_offset
+            # Tiles lying entirely past the vocabulary (the padded tail of the last vocab chunk)
+            # skip the GEMM: their dlogits columns are masked to zero below and are never read by
+            # the dH/dW GEMMs, which only consume the valid columns.
+            if skip_oob_tiles:
+                num_k_tiles = T.if_then_else(local_vocab_offset < N, T.ceildiv(K, BLOCK_K), 0)
+            else:
+                num_k_tiles = T.ceildiv(K, BLOCK_K)
 
             T.clear(buf)
-            for k_tile in T.Pipelined(T.ceildiv(K, BLOCK_K), num_stages=num_stages):
+            for k_tile in T.Pipelined(num_k_tiles, num_stages=num_stages):
                 T.copy(hidden[bx * BLOCK_M, k_tile * BLOCK_K], hidden_shared)
                 T.copy(weight[local_vocab_offset, k_tile * BLOCK_K], weight_shared)
-                T.gemm(hidden_shared, weight_shared, buf, transpose_B=True)
+                T.gemm(hidden_shared, weight_shared, buf, transpose_B=True, policy=gemm_policy, k_pack=k_pack)
 
-            for i in T.Parallel(BLOCK_M):
-                row = bx * BLOCK_M + i
-                lse_s[i] = T.if_then_else(row < M, lse[row], 0.0)
-                if HAS_LOGPROBS_GRAD:
+            if not use_small_k and HAS_LOGPROBS_GRAD:
+                for i in T.Parallel(BLOCK_M):
+                    row = bx * BLOCK_M + i
+                    lse_s[i] = T.if_then_else(row < M, lse[row], 0.0)
                     grad_lp_sum_s[i] = T.if_then_else(row < M, grad_logprobs_sum[row], 0.0)
-                else:
-                    grad_lp_sum_s[i] = 0.0
-                if HAS_ENTROPY_GRAD:
-                    mean_s[i] = T.if_then_else(row < M, mean_logits[row], 0.0)
-                    grad_ent_s[i] = T.if_then_else(row < M, grad_entropy[row], 0.0)
-                else:
-                    mean_s[i] = 0.0
-                    grad_ent_s[i] = 0.0
+                    if HAS_ENTROPY_GRAD:
+                        mean_s[i] = T.if_then_else(row < M, mean_logits[row], 0.0)
+                        grad_ent_s[i] = T.if_then_else(row < M, grad_entropy[row], 0.0)
+                    else:
+                        mean_s[i] = 0.0
+                        grad_ent_s[i] = 0.0
 
             if HAS_BIAS:
                 for j in T.Parallel(BLOCK_N):
                     bias_s[j] = T.if_then_else(local_vocab_offset + j < N, bias[local_vocab_offset + j], 0.0)
-
-            if use_small_k and HAS_LOGPROBS_GRAD:
-                for i, idx in T.Parallel(BLOCK_M, topk):
-                    row = bx * BLOCK_M + i
-                    label_col_s[i, idx] = T.if_then_else(row < M, labels[row, idx] - tile_global_vocab, -1)
-                    grad_lp_s[i, idx] = T.if_then_else(row < M, grad_logprobs[row, idx], 0.0)
 
             if use_small_k or not HAS_LOGPROBS_GRAD:
                 for i, j in T.Parallel(BLOCK_M, BLOCK_N):
@@ -1109,14 +1166,23 @@ def linear_cross_entropy_bwd_dlogits_sm90(
                     else:
                         logit = raw_logit * inv_temperature
                         dlogit_scale = inv_temperature
-                    prob = T.if_then_else(is_valid, T.exp(logit - lse_s[i]), 0.0)
-                    grad = T.alloc_var(T.float32, init=-grad_lp_sum_s[i] * prob)
+                    row_ok = row < M
+                    lse_v = T.if_then_else(row_ok, lse[row], 0.0)
+                    if HAS_LOGPROBS_GRAD:
+                        grad_lp_sum_v = T.if_then_else(row_ok, grad_logprobs_sum[row], 0.0)
+                    else:
+                        grad_lp_sum_v = 0.0
+                    prob = T.if_then_else(is_valid, T.exp(logit - lse_v), 0.0)
+                    grad = T.alloc_var(T.float32, init=-grad_lp_sum_v * prob)
                     if HAS_ENTROPY_GRAD:
-                        grad -= grad_ent_s[i] * prob * (logit - mean_s[i])
+                        grad_ent_v = T.if_then_else(row_ok, grad_entropy[row], 0.0)
+                        mean_v = T.if_then_else(row_ok, mean_logits[row], 0.0)
+                        grad -= grad_ent_v * prob * (logit - mean_v)
                     if use_small_k and HAS_LOGPROBS_GRAD:
                         for idx in T.unroll(topk):
-                            if j == label_col_s[i, idx]:
-                                grad += grad_lp_s[i, idx]
+                            if row_ok:
+                                if j == labels[row, idx] - tile_global_vocab:
+                                    grad += grad_logprobs[row, idx]
                     dlogits_s[i, j] = T.if_then_else(
                         is_valid,
                         T.cast(grad * dlogit_scale, dtype),

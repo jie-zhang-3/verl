@@ -12,6 +12,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 import math
+import warnings
 from functools import lru_cache
 
 import torch
@@ -35,6 +36,101 @@ def _cuda_arch_tier(device: torch.device, hidden_size: int, dtype: torch.dtype) 
     if major == 9:
         return "sm90"
     return "generic"
+
+
+# On ROCm torch, the default hipBLASLt backend blocks the host for ~360 ms on every
+# bf16 x bf16 -> fp32 (``out_dtype=torch.float32``) GEMM, which left the GPU ~88% idle in the
+# chunked backward.  rocBLAS runs the same GEMM asynchronously (and slightly faster), so the
+# fp32-accumulating dH GEMM is routed through it.  The backend preference is a host-side,
+# launch-time setting; it is restored immediately after each call.
+_ROCM_FP32_OUT_BLAS_BACKEND = "rocblas"
+_ROCM_DW_ON_ROCBLAS = False
+# With the host stall gone, fewer/larger chunks help.  The vendor GEMM solution choice is very
+# sensitive to the chunk width on MI300A: chunks that are an odd multiple of 128 avoid the slow
+# rocBLAS dH tiles seen at 6144 (power-of-two-ish leading dimension), and hipBLASLt's dW is on its
+# fast plateau up to 5760 rows (9.6 ms at 6144 vs 7.5 ms at 5760).
+_ROCM_LARGE_M_VOCAB_CHUNK = 5760
+# Accumulate dH in a transposed ([H, M]) fp32 buffer: rocBLAS then runs C^T += W^T . dlogits^T,
+# whose Tensile solution is ~15-30% faster than the row-major [M, H] accumulate on these shapes.
+_ROCM_DH_TRANSPOSED_ACCUM = True
+# hipBLASLt dW (dlogits^T . hidden) is split into row blocks of at most this many vocab rows.
+_ROCM_DW_MAX_ROWS = 5760
+
+
+def _is_rocm_cuda(device: torch.device) -> bool:
+    return device.type == "cuda" and getattr(torch.version, "hip", None) is not None
+
+
+class _PreferRocblas:
+    """Temporarily prefer rocBLAS (torch's ``Cublas`` backend enum on ROCm)."""
+
+    __slots__ = ("enabled", "prev")
+
+    def __init__(self, enabled: bool):
+        self.enabled = enabled
+        self.prev = None
+
+    def __enter__(self):
+        if self.enabled:
+            self.prev = torch._C._get_blas_preferred_backend()
+            if self.prev != torch._C._BlasBackend.Cublas:
+                with warnings.catch_warnings():
+                    # Silence torch's "preferred_blas_library is experimental" notice.
+                    warnings.simplefilter("ignore", UserWarning)
+                    torch._C._set_blas_preferred_backend(torch._C._BlasBackend.Cublas)
+            else:
+                self.prev = None
+        return self
+
+    def __exit__(self, *exc):
+        if self.prev is not None:
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                torch._C._set_blas_preferred_backend(self.prev)
+            self.prev = None
+        return False
+
+
+@lru_cache(maxsize=1)
+def _get_transpose_cast_kernel():
+    """Triton kernel writing ``dst = src.T.to(dst.dtype)`` for a row-major 2-D ``src``.
+
+    torch's generic strided copy takes ~10 ms for the [H, M] fp32 -> [M, H] bf16 transpose-cast
+    of the transposed dH accumulator at M=65536, H=5120; a tiled kernel takes ~0.65 ms.
+    Returns None when Triton is unavailable (callers fall back to torch).
+    """
+    try:
+        import triton
+        import triton.language as tl
+    except Exception:  # pragma: no cover - triton is optional here
+        return None
+
+    @triton.jit
+    def _transpose_cast_kernel(src, dst, R, C, BLOCK_R: tl.constexpr, BLOCK_C: tl.constexpr):
+        r = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
+        c = tl.program_id(1) * BLOCK_C + tl.arange(0, BLOCK_C)
+        mask = (r[:, None] < R) & (c[None, :] < C)
+        x = tl.load(src + r[:, None].to(tl.int64) * C + c[None, :], mask=mask)
+        tl.store(dst + c[None, :].to(tl.int64) * R + r[:, None], x.to(dst.dtype.element_ty), mask=mask)
+
+    def launch(src: torch.Tensor, dst: torch.Tensor):
+        rows, cols = src.shape
+        block_r, block_c = 128, 128
+        grid = (triton.cdiv(rows, block_r), triton.cdiv(cols, block_c))
+        _transpose_cast_kernel[grid](src, dst, rows, cols, BLOCK_R=block_r, BLOCK_C=block_c, num_warps=8)
+
+    return launch
+
+
+def _transposed_accum_to(accum_t: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """Return a contiguous ``dtype`` copy of ``accum_t`` (a ``.T`` view of a row-major buffer)."""
+    base = accum_t.T
+    kernel = _get_transpose_cast_kernel() if base.is_contiguous() else None
+    if kernel is None:
+        return accum_t.to(dtype, memory_format=torch.contiguous_format)
+    out = torch.empty(accum_t.shape, dtype=dtype, device=accum_t.device)
+    kernel(base, out)
+    return out
 
 
 def _get_backend_kernels(device_type: str):
@@ -387,7 +483,7 @@ class LinearCrossEntropy(torch.autograd.Function):
             if aligned_local_vocab_size <= 32768 and num_tokens <= 8192:
                 max_vocab_chunk = 32768
             elif num_tokens > 32768:
-                max_vocab_chunk = 4096
+                max_vocab_chunk = _ROCM_LARGE_M_VOCAB_CHUNK if _is_rocm_cuda(hidden.device) else 4096
             else:
                 max_vocab_chunk = 16384
         else:
@@ -400,8 +496,15 @@ class LinearCrossEntropy(torch.autograd.Function):
             device=hidden.device,
         )
         single_chunk = hidden.device.type == "cuda" and vocab_chunk >= local_vocab_size
+        # GEMM layout/split choices below were tuned on MI300A for the large-M (> 32768 tokens) regime.
+        rocm_large_m = _is_rocm_cuda(hidden.device) and num_tokens > 32768
+        dh_transposed = not single_chunk and rocm_large_m and _ROCM_DH_TRANSPOSED_ACCUM
         if single_chunk:
             grad_hidden_2d = torch.empty_like(hidden)
+        elif dh_transposed:
+            grad_hidden_accum = torch.empty(
+                (hidden_size, num_tokens), dtype=torch.float32, device=hidden.device
+            ).T
         else:
             grad_hidden_accum = torch.empty_like(hidden, dtype=torch.float32)
         grad_weight = torch.empty_like(weight)
@@ -420,41 +523,65 @@ class LinearCrossEntropy(torch.autograd.Function):
                 if arch_tier == "sm100"
                 else backend_kernels.linear_cross_entropy_bwd_dlogits_sm90
             )
-            dlogits_kernel = bwd_fn(
-                local_vocab_size,
-                hidden_size,
-                topk,
-                vocab_chunk,
-                has_logprobs_grad,
-                has_entropy_grad,
-                dtype=hidden.dtype,
-                HAS_BIAS=has_bias,
-                HAS_SOFTCAP=has_softcap,
-            )
+
+            def _make_dlogits_kernel(chunk):
+                return bwd_fn(
+                    local_vocab_size,
+                    hidden_size,
+                    topk,
+                    chunk,
+                    has_logprobs_grad,
+                    has_entropy_grad,
+                    dtype=hidden.dtype,
+                    HAS_BIAS=has_bias,
+                    HAS_SOFTCAP=has_softcap,
+                )
         else:
-            dlogits_kernel = backend_kernels.linear_cross_entropy_bwd_dlogits(
-                local_vocab_size,
-                hidden_size,
-                topk,
-                vocab_chunk,
-                has_logprobs_grad,
-                has_entropy_grad,
-                dtype=hidden.dtype,
-                BLOCK_M=block_m,
-                BLOCK_N=block_n,
-                BLOCK_K=block_k,
-                num_threads=num_threads,
-                num_stages=num_stages,
-                min_blocks_per_sm=min_blocks_per_sm,
-                HAS_BIAS=has_bias,
-                HAS_SOFTCAP=has_softcap,
-            )
+
+            def _make_dlogits_kernel(chunk):
+                return backend_kernels.linear_cross_entropy_bwd_dlogits(
+                    local_vocab_size,
+                    hidden_size,
+                    topk,
+                    chunk,
+                    has_logprobs_grad,
+                    has_entropy_grad,
+                    dtype=hidden.dtype,
+                    BLOCK_M=block_m,
+                    BLOCK_N=block_n,
+                    BLOCK_K=block_k,
+                    num_threads=num_threads,
+                    num_stages=num_stages,
+                    min_blocks_per_sm=min_blocks_per_sm,
+                    HAS_BIAS=has_bias,
+                    HAS_SOFTCAP=has_softcap,
+                )
+
+        dlogits_kernel = _make_dlogits_kernel(vocab_chunk)
+        # The last (partial) chunk would otherwise run a full-width dlogits launch (e.g. 25 ms of
+        # MFMA work for 256 valid columns).  On CUDA-like devices, launch a narrower instance of the
+        # same kernel that writes a compact [M, tail_chunk] view of the dlogits scratch instead.
+        tail_vocab = local_vocab_size % vocab_chunk
+        tail_chunk = (tail_vocab + block_n - 1) // block_n * block_n
+        use_tail_kernel = hidden.device.type == "cuda" and 0 < tail_chunk < vocab_chunk
+        if use_tail_kernel:
+            tail_dlogits_kernel = _make_dlogits_kernel(tail_chunk)
+            tail_dlogits = dlogits.view(-1)[: num_tokens * tail_chunk].view(num_tokens, tail_chunk)
 
         inv_temperature = 1.0 / temperature
+        rocm_fp32_out_rocblas = (
+            not single_chunk and _is_rocm_cuda(hidden.device) and _ROCM_FP32_OUT_BLAS_BACKEND == "rocblas"
+        )
+        dw_rocblas = rocm_fp32_out_rocblas and _ROCM_DW_ON_ROCBLAS
+        dw_max_rows = _ROCM_DW_MAX_ROWS if rocm_large_m else 0
         dlogits_valid = dlogits
         for vocab_offset in range(0, local_vocab_size, vocab_chunk):
+            valid_vocab = min(vocab_chunk, local_vocab_size - vocab_offset)
+            chunk_kernel, chunk_dlogits = dlogits_kernel, dlogits
+            if use_tail_kernel and valid_vocab != vocab_chunk:
+                chunk_kernel, chunk_dlogits = tail_dlogits_kernel, tail_dlogits
             if use_fast_cuda_bwd:
-                dlogits_kernel(
+                chunk_kernel(
                     hidden,
                     weight,
                     labels,
@@ -469,10 +596,10 @@ class LinearCrossEntropy(torch.autograd.Function):
                     softcap_val,
                     vocab_start,
                     vocab_offset,
-                    dlogits,
+                    chunk_dlogits,
                 )
             else:
-                dlogits_kernel(
+                chunk_kernel(
                     hidden,
                     weight,
                     labels,
@@ -486,41 +613,58 @@ class LinearCrossEntropy(torch.autograd.Function):
                     softcap_val,
                     vocab_start,
                     vocab_offset,
-                    dlogits,
+                    chunk_dlogits,
                 )
 
-            valid_vocab = min(vocab_chunk, local_vocab_size - vocab_offset)
-            dlogits_valid = dlogits
-            if valid_vocab != vocab_chunk:
+            dlogits_valid = chunk_dlogits
+            if valid_vocab != chunk_dlogits.shape[1]:
                 dlogits_valid = (
-                    dlogits[:, :valid_vocab] if hidden.device.type == "cuda" else dlogits[:, :valid_vocab].contiguous()
+                    chunk_dlogits[:, :valid_vocab]
+                    if hidden.device.type == "cuda"
+                    else chunk_dlogits[:, :valid_vocab].contiguous()
                 )
             weight_chunk = weight[vocab_offset : vocab_offset + valid_vocab]
 
             if single_chunk:
                 torch.mm(dlogits_valid, weight_chunk, out=grad_hidden_2d)
             else:
-                torch.addmm(
-                    grad_hidden_accum,
-                    dlogits_valid,
-                    weight_chunk,
-                    beta=int(vocab_offset != 0),
-                    out_dtype=torch.float32,
-                    out=grad_hidden_accum,
-                )
-            torch.mm(
-                dlogits_valid.T,
-                hidden,
-                out=grad_weight[vocab_offset : vocab_offset + valid_vocab],
-            )
+                with _PreferRocblas(rocm_fp32_out_rocblas):
+                    torch.addmm(
+                        grad_hidden_accum,
+                        dlogits_valid,
+                        weight_chunk,
+                        beta=int(vocab_offset != 0),
+                        out_dtype=torch.float32,
+                        out=grad_hidden_accum,
+                    )
+            with _PreferRocblas(dw_rocblas):
+                if dw_max_rows <= 0 or valid_vocab <= dw_max_rows:
+                    torch.mm(
+                        dlogits_valid.T,
+                        hidden,
+                        out=grad_weight[vocab_offset : vocab_offset + valid_vocab],
+                    )
+                else:
+                    for row in range(0, valid_vocab, dw_max_rows):
+                        rows = min(dw_max_rows, valid_vocab - row)
+                        torch.mm(
+                            dlogits_valid[:, row : row + rows].T,
+                            hidden,
+                            out=grad_weight[vocab_offset + row : vocab_offset + row + rows],
+                        )
             if grad_bias is not None:
                 grad_bias[vocab_offset : vocab_offset + valid_vocab] = dlogits_valid.sum(dim=0, dtype=torch.float32).to(
                     ctx.bias_dtype
                 )
 
-        del dlogits, dlogits_valid
+        # Drop every view of the dlogits scratch so it is freed before the final dH cast.
+        del dlogits, dlogits_valid, chunk_dlogits
+        if use_tail_kernel:
+            del tail_dlogits
         if single_chunk:
             grad_hidden = grad_hidden_2d.reshape(ctx.original_hidden_shape)
+        elif dh_transposed:
+            grad_hidden = _transposed_accum_to(grad_hidden_accum, hidden.dtype).reshape(ctx.original_hidden_shape)
         else:
             grad_hidden = grad_hidden_accum.to(hidden.dtype).reshape(ctx.original_hidden_shape)
         return grad_hidden, grad_weight, None, None, None, grad_bias, None
