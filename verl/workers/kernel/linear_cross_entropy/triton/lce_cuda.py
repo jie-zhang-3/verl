@@ -43,7 +43,11 @@ from verl.utils.distributed.device import get_device_capability, get_device_name
 try:
     import triton
     import triton.language as tl
-    from triton.language.extra.cuda import libdevice
+
+    if torch.version.hip is not None:
+        from triton.language.extra.hip import libdevice
+    else:
+        from triton.language.extra.cuda import libdevice
 
     HAVE_TRITON = True
     SUPPORT_CUDA_TMA = is_cuda_available and get_device_capability()[0] >= 9 and hasattr(tl, "make_tensor_descriptor")
