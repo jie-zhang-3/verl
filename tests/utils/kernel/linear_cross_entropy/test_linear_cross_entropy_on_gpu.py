@@ -47,9 +47,17 @@ def _require_backend(impl_backend: str):
             pytest.skip("tilelang linear_cross_entropy backend is only supported on NVIDIA CUDA and Ascend 950")
     elif impl_backend == "triton":
         pytest.importorskip("triton")
+    elif impl_backend == "gluon":
+        pytest.importorskip("triton.experimental.gluon")
+        if DEVICE_NAME != "cuda" or torch.version.hip is None:
+            pytest.skip("gluon linear_cross_entropy backend is only supported on ROCm GPUs")
+    elif impl_backend == "flydsl":
+        pytest.importorskip("flydsl")
+        if DEVICE_NAME != "cuda" or torch.version.hip is None:
+            pytest.skip("flydsl linear_cross_entropy backend is only supported on ROCm GPUs")
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon", "flydsl"])
 @pytest.mark.parametrize("num_splits", [1, 5, 31, 32, 33, 297])
 def test_local_reduce_matches_pytorch(impl_backend: str, num_splits: int):
     _require_backend(impl_backend)
@@ -69,6 +77,14 @@ def test_local_reduce_matches_pytorch(impl_backend: str, num_splits: int):
 
     if impl_backend == "tilelang":
         from verl.workers.kernel.linear_cross_entropy.tilelang import _get_backend_kernels
+
+        backend_kernels = _get_backend_kernels(DEVICE_NAME)
+    elif impl_backend == "gluon":
+        from verl.workers.kernel.linear_cross_entropy.gluon import _get_backend_kernels
+
+        backend_kernels = _get_backend_kernels(DEVICE_NAME)
+    elif impl_backend == "flydsl":
+        from verl.workers.kernel.linear_cross_entropy.flydsl import _get_backend_kernels
 
         backend_kernels = _get_backend_kernels(DEVICE_NAME)
     else:
@@ -107,7 +123,7 @@ def test_local_reduce_matches_pytorch(impl_backend: str, num_splits: int):
         )
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon", "flydsl"])
 def test_linear_cross_entropy_forward_matches_pytorch(impl_backend: str):
     _require_backend(impl_backend)
     torch.manual_seed(0)
@@ -195,7 +211,7 @@ def test_linear_cross_entropy_forward_matches_pytorch(impl_backend: str):
     torch.testing.assert_close(actual_entropy, expected_entropy_fp32, atol=2e-4, rtol=2e-5)
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon", "flydsl"])
 def test_single_label_batched_backward_preserves_shape(impl_backend: str):
     _require_backend(impl_backend)
     torch.manual_seed(1)
@@ -251,7 +267,7 @@ def test_single_label_batched_backward_preserves_shape(impl_backend: str):
         linear_cross_entropy(hidden, weight, labels.transpose(0, 1), impl_backend=impl_backend)
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon", "flydsl"])
 @pytest.mark.parametrize("use_entropy_grad", [False, True])
 def test_linear_cross_entropy_backward_matches_pytorch(impl_backend: str, use_entropy_grad: bool):
     _require_backend(impl_backend)
@@ -336,7 +352,7 @@ def test_linear_cross_entropy_backward_matches_pytorch(impl_backend: str, use_en
     )
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon", "flydsl"])
 @pytest.mark.parametrize("use_entropy_grad", [False, True])
 def test_linear_cross_entropy_single_label_and_unaligned_vocab_boundaries(
     impl_backend: str,
@@ -577,7 +593,7 @@ def _run_tensor_parallel_test(rank: int, world_size: int, init_file: str, impl_b
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon", "flydsl"])
 def test_linear_cross_entropy_matches_tensor_parallel_pytorch(impl_backend: str):
     _require_backend(impl_backend)
     world_size = 2
@@ -617,7 +633,7 @@ def _reference_linear_cross_entropy(
     return logprobs, entropy
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon", "flydsl"])
 @pytest.mark.parametrize(
     ("use_bias", "softcap"),
     [
@@ -725,7 +741,7 @@ def test_linear_cross_entropy_bias_and_softcap_matches_pytorch(
         torch.testing.assert_close(gw_f, actual_grads[1], atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon", "flydsl"])
 def test_linear_cross_entropy_strongly_negative_logits_no_nan(impl_backend: str):
     """Regression test for all-negative logit rows avoiding 0-initialized max underflow."""
     _require_backend(impl_backend)
@@ -819,7 +835,7 @@ def test_triton_all_backward_modes_bias_and_softcap(backward_mode: str):
         lce_backend.set_backward_method(prev_mode)
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon", "flydsl"])
 def test_linear_cross_entropy_bias_and_softcap_validation(impl_backend: str):
     _require_backend(impl_backend)
 
@@ -998,7 +1014,7 @@ def _run_tp_bias_softcap_test(rank: int, world_size: int, init_file: str, impl_b
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("impl_backend", ["tilelang", "triton"])
+@pytest.mark.parametrize("impl_backend", ["tilelang", "triton", "gluon", "flydsl"])
 def test_linear_cross_entropy_tp_bias_and_softcap(impl_backend: str):
     _require_backend(impl_backend)
     world_size = 2

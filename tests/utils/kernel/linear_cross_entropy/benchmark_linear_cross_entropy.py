@@ -117,6 +117,17 @@ def _backend_available(backend: str, device_name: str) -> bool:
         return importlib.util.find_spec("triton") is not None and device_name in ("cuda", "npu")
     if backend == "tilelang":
         return importlib.util.find_spec("tilelang") is not None and device_name in ("cuda", "npu")
+    if backend == "gluon":
+        return (
+            importlib.util.find_spec("triton") is not None
+            and importlib.util.find_spec("triton.experimental.gluon") is not None
+            and device_name == "cuda"
+            and torch.version.hip is not None
+        )
+    if backend == "flydsl":
+        return (
+            importlib.util.find_spec("flydsl") is not None and device_name == "cuda" and torch.version.hip is not None
+        )
     return False
 
 
@@ -703,6 +714,8 @@ def _run_tp_worker(
         "eager": "Eager (FSDP)" if tp_size == 1 else "Eager (Megatron)",
         "triton": "Triton",
         "tilelang": "TileLang",
+        "gluon": "Gluon",
+        "flydsl": "FlyDSL",
     }
 
     for topk in args.topk:
@@ -832,7 +845,7 @@ def _parse_args() -> argparse.Namespace:
         type=str,
         nargs="+",
         default=["eager", "triton", "tilelang"],
-        choices=["eager", "triton", "tilelang"],
+        choices=["eager", "triton", "tilelang", "gluon", "flydsl"],
         help="Backends to benchmark (default: eager triton tilelang).",
     )
     parser.add_argument("--temperature", type=float, default=1.0, help="Softmax temperature (default: 1.0).")

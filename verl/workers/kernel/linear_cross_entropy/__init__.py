@@ -109,6 +109,8 @@ def linear_cross_entropy(
             - ``"triton"``: Triton fused kernel on CUDA GPUs and Ascend NPUs.
             - ``"tilelang"``: TileLang fused kernel on CUDA GPUs and Ascend NPUs.
             - ``"liger"``: Liger FLSCE / TP-FLSCE kernel (single-label).
+            - ``"gluon"``: Triton Gluon fused kernel (ROCm CDNA GPUs only, ``reduction="none"``).
+            - ``"flydsl"``: FlyDSL fused kernel (ROCm CDNA GPUs only, ``reduction="none"``).
             Defaults to ``"triton"``.
 
     Returns:
@@ -181,8 +183,33 @@ def linear_cross_entropy(
             softcap,
         )
 
+    if impl_backend in ("gluon", "flydsl"):
+        # ROCm-only backends: fused GEMM + online-softmax kernels written in Triton Gluon (explicit AMD MFMA
+        # layouts) or FlyDSL (MLIR/ROCDL), mirroring the TileLang design. Single-label and multi-label
+        # (topk) queries, bias, softcap and vocabulary-parallel TP are supported; reduction must be "none".
+        if hidden.device.type != "cuda" or torch.version.hip is None:
+            raise RuntimeError(f"The {impl_backend} linear cross entropy backend requires a ROCm GPU")
+        if reduction != "none":
+            raise ValueError(f"The {impl_backend} linear cross entropy backend only supports reduction='none'")
+
+        if impl_backend == "gluon":
+            from .gluon import linear_cross_entropy as backend_lce
+        else:
+            from .flydsl import linear_cross_entropy as backend_lce
+
+        return backend_lce(
+            hidden,
+            weight,
+            labels,
+            float(temperature),
+            dist_process_group,
+            bias,
+            softcap,
+        )
+
     raise ValueError(
-        f"Unsupported linear cross entropy backend {impl_backend!r}; choose 'triton', 'liger', or 'tilelang'"
+        f"Unsupported linear cross entropy backend {impl_backend!r}; "
+        "choose 'triton', 'liger', 'tilelang', 'gluon', or 'flydsl'"
     )
 
 
