@@ -60,10 +60,15 @@ MASK_PENALTY = gl.constexpr(-1.0e30)
 # NUM_BUFFERS=5 (two direct-to-LDS async-copy stages, single barrier per K slice placed before the last
 # K step so the next slice's first fragments are read under its MFMAs, + the "interleave" schedule):
 # 97.2 -> 83.6 ms (91.4 ms without the schedule).
-FWD_CONFIG = dict(BLOCK_M=256, BLOCK_N=256, BLOCK_K=64, WARPS_M=2, WARPS_N=4, GROUP_M=4, NUM_XCDS=8, NUM_BUFFERS=5)
+# NUM_BUFFERS=6: the same 256x256x64 tile as four 128x128 quadrant accumulators (16x16x32 MFMA) in an
+# 8-wave ping-pong (``_gemm_tile_pp``): the two 4-wave groups run one pipeline stage apart, so one group's
+# LDS fragment reads + async copies overlap the other group's MFMAs. 83.3 -> 78.7 ms (fwd mainloop).
+FWD_CONFIG = dict(BLOCK_M=256, BLOCK_N=256, BLOCK_K=64, WARPS_M=2, WARPS_N=4, GROUP_M=4, NUM_XCDS=8, NUM_BUFFERS=6)
 # Backward dlogits recompute (same GEMM tile), launched once per vocab chunk. Per 7168-wide chunk at
 # M=65536, H=5120: 5.74 ms (GROUP_M=4), 5.84 (8), 6.45 (16), 5.92 (2); WARPS 4x2 5.82; 1 LDS stage 6.93.
-BWD_CONFIG = dict(BLOCK_M=256, BLOCK_N=256, BLOCK_K=64, WARPS_M=2, WARPS_N=4, GROUP_M=4, NUM_XCDS=8, NUM_BUFFERS=5)
+BWD_CONFIG = dict(BLOCK_M=256, BLOCK_N=256, BLOCK_K=64, WARPS_M=2, WARPS_N=4, GROUP_M=4, NUM_XCDS=8, NUM_BUFFERS=6)
+# MFMA instruction of the NUM_BUFFERS=6 ping-pong main loop.
+PP_INSTR = gl.constexpr([16, 16, 32])
 # Largest topk whose one-hot label term is folded into the dlogits epilogue (unrolled compare);
 # larger topk uses the sparse label scatter kernel.
 BWD_DENSE_LABEL_MAX_TOPK = 8
@@ -346,6 +351,196 @@ def _gemm_tile(
 
 
 @gluon.jit
+def _gemm_tile_pp(
+    h_ptr,
+    w_ptr,
+    row0,
+    col0,
+    M,
+    N,
+    K: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    WARPS_M: gl.constexpr,
+    WARPS_N: gl.constexpr,
+):
+    """NUM_BUFFERS=6 main loop: ``(acc_tl, acc_tr, acc_bl, acc_br)`` fp32 128x128 quadrants of the
+    ``hidden[row0:+BM] @ weight[col0:+BN].T`` tile in the ``_pp_mfma_layout`` layout.
+
+    Each quadrant operand (A top/bottom 128x64, B left/right 64x128) has its own double-buffered LDS
+    tile filled by direct-to-LDS async copies (XOR-permuted global offsets, read through the swizzled
+    view as in the NUM_BUFFERS=5 path). Per 64-wide K slice four regions run, each one quadrant MFMA
+    stage followed by a memory stage (the next operand's fragment read + one quadrant copy), separated
+    by CTA barriers. ``_mainloop_sched_patch`` delays waves 4..7 by one barrier before the loop (and
+    waves 0..3 after it), so the two 4-wave groups alternate memory and MFMA stages (ping-pong), drops
+    the workgroup fences of the stage barriers (their release would wait for every in-flight copy) and
+    pins the stage boundaries. Because of the one-stage lag, every copy is waited for one region
+    earlier than in lockstep (``wait_group(4)``): the lagging group's wait + barrier must precede the
+    leading group's fragment read.
+    """
+    # The ping-pong patch splits the CTA into two 4-wave groups (threads 0..255 / 256..511).
+    gl.static_assert(WARPS_M * WARPS_N == 8)
+    BLOCK_K: gl.constexpr = 64
+    gl.static_assert(K % (2 * BLOCK_K) == 0)
+    HM: gl.constexpr = BLOCK_M // 2
+    HN: gl.constexpr = BLOCK_N // 2
+    NW: gl.constexpr = WARPS_M * WARPS_N
+    lA: gl.constexpr = gl.BlockedLayout([1, 8], [8, 8], [NW, 1], [1, 0])
+    lB: gl.constexpr = gl.BlockedLayout([8, 1], [8, 8], [1, NW], [0, 1])
+    pA: gl.constexpr = gl.SwizzledSharedLayout(vec=8, per_phase=1, max_phase=1, order=[1, 0])
+    pB: gl.constexpr = gl.SwizzledSharedLayout(vec=8, per_phase=1, max_phase=1, order=[0, 1])
+    sA: gl.constexpr = gl.SwizzledSharedLayout(vec=8, per_phase=1, max_phase=8, order=[1, 0])
+    sB: gl.constexpr = gl.SwizzledSharedLayout(vec=8, per_phase=1, max_phase=8, order=[0, 1])
+    mfma: gl.constexpr = gl.amd.AMDMFMALayout(
+        version=4, instr_shape=PP_INSTR, transposed=True, warps_per_cta=[WARPS_M, WARPS_N]
+    )
+    dA: gl.constexpr = gl.DotOperandLayout(operand_index=0, parent=mfma, k_width=8)
+    dB: gl.constexpr = gl.DotOperandLayout(operand_index=1, parent=mfma, k_width=8)
+    ety: gl.constexpr = h_ptr.type.element_ty
+
+    wAt0 = gl.allocate_shared_memory(ety, [HM, BLOCK_K], pA)
+    wAb0 = gl.allocate_shared_memory(ety, [HM, BLOCK_K], pA)
+    wBl0 = gl.allocate_shared_memory(ety, [BLOCK_K, HN], pB)
+    wBr0 = gl.allocate_shared_memory(ety, [BLOCK_K, HN], pB)
+    wAt1 = gl.allocate_shared_memory(ety, [HM, BLOCK_K], pA)
+    wAb1 = gl.allocate_shared_memory(ety, [HM, BLOCK_K], pA)
+    wBl1 = gl.allocate_shared_memory(ety, [BLOCK_K, HN], pB)
+    wBr1 = gl.allocate_shared_memory(ety, [BLOCK_K, HN], pB)
+    rAt0 = wAt0._reinterpret(ety, [HM, BLOCK_K], sA)
+    rAb0 = wAb0._reinterpret(ety, [HM, BLOCK_K], sA)
+    rBl0 = wBl0._reinterpret(ety, [BLOCK_K, HN], sB)
+    rBr0 = wBr0._reinterpret(ety, [BLOCK_K, HN], sB)
+    rAt1 = wAt1._reinterpret(ety, [HM, BLOCK_K], sA)
+    rAb1 = wAb1._reinterpret(ety, [HM, BLOCK_K], sA)
+    rBl1 = wBl1._reinterpret(ety, [BLOCK_K, HN], sB)
+    rBr1 = wBr1._reinterpret(ety, [BLOCK_K, HN], sB)
+
+    offs_am = gl.arange(0, HM, gl.SliceLayout(1, lA))
+    offs_ak = gl.arange(0, BLOCK_K, gl.SliceLayout(0, lA))
+    offs_bn = gl.arange(0, HN, gl.SliceLayout(0, lB))
+    offs_bk = gl.arange(0, BLOCK_K, gl.SliceLayout(1, lB))
+    a_base = h_ptr + row0.to(gl.int64) * K
+    b_base = w_ptr + col0.to(gl.int64) * K
+    # rows / vocab rows past the end are clamped (results masked by the caller); the K vectors are
+    # XOR-permuted so the plain direct-to-LDS tiles read through the swizzled views hold the swizzle.
+    am_t = gl.minimum(row0 + offs_am, M - 1) - row0
+    am_b = gl.minimum(row0 + HM + offs_am, M - 1) - row0
+    bn_l = gl.minimum(col0 + offs_bn, N - 1) - col0
+    bn_r = gl.minimum(col0 + HN + offs_bn, N - 1) - col0
+    xa = offs_ak[None, :] ^ ((offs_am[:, None] & 7) << 3)
+    xb = offs_bk[:, None] ^ ((offs_bn[None, :] & 7) << 3)
+    o_at = gl.max_contiguous(gl.multiple_of(am_t[:, None] * K + xa, [1, 8]), [1, 8])
+    o_ab = gl.max_contiguous(gl.multiple_of(am_b[:, None] * K + xa, [1, 8]), [1, 8])
+    o_bl = gl.max_contiguous(gl.multiple_of(bn_l[None, :] * K + xb, [8, 1]), [8, 1])
+    o_br = gl.max_contiguous(gl.multiple_of(bn_r[None, :] * K + xb, [8, 1]), [8, 1])
+
+    acc_tl = gl.zeros((HM, HN), gl.float32, mfma)
+    acc_bl = gl.zeros((HM, HN), gl.float32, mfma)
+    acc_tr = gl.zeros((HM, HN), gl.float32, mfma)
+    acc_br = gl.zeros((HM, HN), gl.float32, mfma)
+    ITERS: gl.constexpr = K // BLOCK_K
+
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(wBl0, b_base, o_bl)
+    gl.amd.cdna4.async_copy.commit_group()
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(wAt0, a_base, o_at)
+    gl.amd.cdna4.async_copy.commit_group()
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(wAb0, a_base, o_ab)
+    gl.amd.cdna4.async_copy.commit_group()
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(wBr0, b_base, o_br)
+    gl.amd.cdna4.async_copy.commit_group()
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(wBl1, b_base + BLOCK_K, o_bl)
+    gl.amd.cdna4.async_copy.commit_group()
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(wAt1, a_base + BLOCK_K, o_at)
+    gl.amd.cdna4.async_copy.commit_group()
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(wAb1, a_base + BLOCK_K, o_ab)
+    gl.amd.cdna4.async_copy.commit_group()
+    gl.amd.cdna4.async_copy.buffer_load_to_shared(wBr1, b_base + BLOCK_K, o_br)
+    gl.amd.cdna4.async_copy.commit_group()
+    a_base += 2 * BLOCK_K
+    b_base += 2 * BLOCK_K
+    gl.amd.cdna4.async_copy.wait_group(5)
+    gl.barrier()
+    b_left = gl.amd.cdna4.async_copy.load_shared_relaxed(rBl0, dB)
+    a_top = gl.amd.cdna4.async_copy.load_shared_relaxed(rAt0, dA)
+
+    for k in range(0, ITERS - 2, 2):
+        # sub-iter 0 (buffer 0)
+        gl.amd.cdna4.async_copy.wait_group(4)
+        acc_tl = gl.amd.cdna4.mfma(a_top, b_left, acc_tl)
+        gl.barrier()
+        a_bot = gl.amd.cdna4.async_copy.load_shared_relaxed(rAb0, dA)
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(wBl0, b_base, o_bl)
+        gl.amd.cdna4.async_copy.commit_group()
+        gl.amd.cdna4.async_copy.wait_group(4)
+        acc_bl = gl.amd.cdna4.mfma(a_bot, b_left, acc_bl)
+        gl.barrier()
+        b_right = gl.amd.cdna4.async_copy.load_shared_relaxed(rBr0, dB)
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(wAt0, a_base, o_at)
+        gl.amd.cdna4.async_copy.commit_group()
+        gl.amd.cdna4.async_copy.wait_group(4)
+        acc_tr = gl.amd.cdna4.mfma(a_top, b_right, acc_tr)
+        gl.barrier()
+        b_left = gl.amd.cdna4.async_copy.load_shared_relaxed(rBl1, dB)
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(wAb0, a_base, o_ab)
+        gl.amd.cdna4.async_copy.commit_group()
+        gl.amd.cdna4.async_copy.wait_group(4)
+        acc_br = gl.amd.cdna4.mfma(a_bot, b_right, acc_br)
+        gl.barrier()
+        a_top = gl.amd.cdna4.async_copy.load_shared_relaxed(rAt1, dA)
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(wBr0, b_base, o_br)
+        gl.amd.cdna4.async_copy.commit_group()
+        # sub-iter 1 (buffer 1)
+        gl.amd.cdna4.async_copy.wait_group(4)
+        acc_tl = gl.amd.cdna4.mfma(a_top, b_left, acc_tl)
+        gl.barrier()
+        a_bot = gl.amd.cdna4.async_copy.load_shared_relaxed(rAb1, dA)
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(wBl1, b_base + BLOCK_K, o_bl)
+        gl.amd.cdna4.async_copy.commit_group()
+        gl.amd.cdna4.async_copy.wait_group(4)
+        acc_bl = gl.amd.cdna4.mfma(a_bot, b_left, acc_bl)
+        gl.barrier()
+        b_right = gl.amd.cdna4.async_copy.load_shared_relaxed(rBr1, dB)
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(wAt1, a_base + BLOCK_K, o_at)
+        gl.amd.cdna4.async_copy.commit_group()
+        gl.amd.cdna4.async_copy.wait_group(4)
+        acc_tr = gl.amd.cdna4.mfma(a_top, b_right, acc_tr)
+        gl.barrier()
+        b_left = gl.amd.cdna4.async_copy.load_shared_relaxed(rBl0, dB)
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(wAb1, a_base + BLOCK_K, o_ab)
+        gl.amd.cdna4.async_copy.commit_group()
+        gl.amd.cdna4.async_copy.wait_group(4)
+        acc_br = gl.amd.cdna4.mfma(a_bot, b_right, acc_br)
+        gl.barrier()
+        a_top = gl.amd.cdna4.async_copy.load_shared_relaxed(rAt0, dA)
+        gl.amd.cdna4.async_copy.buffer_load_to_shared(wBr1, b_base + BLOCK_K, o_br)
+        gl.amd.cdna4.async_copy.commit_group()
+        a_base += 2 * BLOCK_K
+        b_base += 2 * BLOCK_K
+
+    acc_tl = gl.amd.cdna4.mfma(a_top, b_left, acc_tl)
+    gl.amd.cdna4.async_copy.wait_group(5)
+    a_bot = gl.amd.cdna4.async_copy.load_shared_relaxed(rAb0, dA)
+    acc_bl = gl.amd.cdna4.mfma(a_bot, b_left, acc_bl)
+    gl.amd.cdna4.async_copy.wait_group(4)
+    b_right = gl.amd.cdna4.async_copy.load_shared_relaxed(rBr0, dB)
+    acc_tr = gl.amd.cdna4.mfma(a_top, b_right, acc_tr)
+    gl.amd.cdna4.async_copy.wait_group(3)
+    b_left = gl.amd.cdna4.async_copy.load_shared_relaxed(rBl1, dB)
+    acc_br = gl.amd.cdna4.mfma(a_bot, b_right, acc_br)
+    gl.amd.cdna4.async_copy.wait_group(2)
+    a_top = gl.amd.cdna4.async_copy.load_shared_relaxed(rAt1, dA)
+    acc_tl = gl.amd.cdna4.mfma(a_top, b_left, acc_tl)
+    gl.amd.cdna4.async_copy.wait_group(1)
+    a_bot = gl.amd.cdna4.async_copy.load_shared_relaxed(rAb1, dA)
+    acc_bl = gl.amd.cdna4.mfma(a_bot, b_left, acc_bl)
+    gl.amd.cdna4.async_copy.wait_group(0)
+    b_right = gl.amd.cdna4.async_copy.load_shared_relaxed(rBr1, dB)
+    acc_tr = gl.amd.cdna4.mfma(a_top, b_right, acc_tr)
+    acc_br = gl.amd.cdna4.mfma(a_bot, b_right, acc_br)
+    return acc_tl, acc_tr, acc_bl, acc_br
+
+
+@gluon.jit
 def _mma_xbar_async(
     cur_wa,
     cur_wb,
@@ -477,6 +672,149 @@ def _fwd_capture_targets(
 
 
 @gluon.jit
+def _fwd_capture_targets_lr(
+    z_l,
+    z_r,
+    e_begin,
+    e_end,
+    seg_base,
+    col0,
+    perm_ptr,
+    labels_ptr,
+    out_ptr,
+    R_OFF,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    TOPK: gl.constexpr,
+    BLOCK_E: gl.constexpr,
+    PAD: gl.constexpr = 2,
+):
+    """``_fwd_capture_targets`` for the left/right ``[BLOCK_M, BLOCK_N]`` quadrants (rows ``R_OFF`` ..)
+    of a NUM_BUFFERS=6 vocab tile: one pass over the tile's entries, four staging phases."""
+    if e_end > e_begin:
+        HALF_N: gl.constexpr = BLOCK_N // 2
+        buf_l: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[HALF_N, PAD]], [BLOCK_M, HALF_N], [1, 0])
+        flat_l: gl.constexpr = gl.PaddedSharedLayout.with_identity_for([[HALF_N, PAD]], [BLOCK_M * HALF_N], [0])
+        e_l: gl.constexpr = gl.BlockedLayout([1], [64], [NUM_WARPS], [0])
+        buf = gl.allocate_shared_memory(gl.float32, [BLOCK_M, HALF_N], buf_l)
+        flat_buf = buf._reinterpret(gl.float32, [BLOCK_M * HALF_N], flat_l)
+        zl_even, zl_odd = gl.split(gl.reshape(z_l, [BLOCK_M, HALF_N, 2]))
+        zr_even, zr_odd = gl.split(gl.reshape(z_r, [BLOCK_M, HALF_N, 2]))
+        for e0 in range(e_begin, e_end, BLOCK_E):
+            e = e0 + gl.arange(0, BLOCK_E, layout=e_l)
+            m = e < e_end
+            lp = gl.load(perm_ptr + seg_base + e, mask=m, other=0).to(gl.int32)
+            flat = seg_base + lp
+            c = gl.load(labels_ptr + flat, mask=m, other=0).to(gl.int32) - col0
+            r = lp // TOPK - R_OFF
+            m = m & (r >= 0) & (r < BLOCK_M)
+            right = c >= BLOCK_N
+            cq = gl.where(right, c - BLOCK_N, c)
+            odd = (cq & 1) != 0
+            li = gl.where(m, r * HALF_N + (cq >> 1), 0)
+            gl.barrier()
+            buf.store(zl_even)
+            gl.barrier()
+            v_le = flat_buf.gather(li, 0)
+            gl.barrier()
+            buf.store(zl_odd)
+            gl.barrier()
+            v_lo = flat_buf.gather(li, 0)
+            gl.barrier()
+            buf.store(zr_even)
+            gl.barrier()
+            v_re = flat_buf.gather(li, 0)
+            gl.barrier()
+            buf.store(zr_odd)
+            gl.barrier()
+            v_ro = flat_buf.gather(li, 0)
+            v = gl.where(right, gl.where(odd, v_ro, v_re), gl.where(odd, v_lo, v_le))
+            gl.store(out_ptr + flat, v, mask=m)
+
+
+@gluon.jit
+def _fwd_pp_half(
+    acc_l,
+    acc_r,
+    half: gl.constexpr,
+    row0,
+    col0,
+    pid_n,
+    bias_ptr,
+    pmax_ptr,
+    psum_ptr,
+    pwsum_ptr,
+    M,
+    N,
+    num_splits,
+    inv_temperature,
+    inv_softcap,
+    softcap_x_inv_t,
+    cap_begin,
+    cap_end,
+    cap_perm_ptr,
+    cap_labels_ptr,
+    cap_out_ptr,
+    HAS_BIAS: gl.constexpr,
+    HAS_SOFTCAP: gl.constexpr,
+    HM: gl.constexpr,
+    HN: gl.constexpr,
+    NUM_WARPS: gl.constexpr,
+    layout: gl.constexpr,
+    CAPTURE: gl.constexpr,
+    CAP_TOPK: gl.constexpr,
+    CAP_BLOCK_E: gl.constexpr,
+):
+    """Forward epilogue of one 128-row half (left + right quadrants) of a NUM_BUFFERS=6 tile."""
+    row_l: gl.constexpr = gl.SliceLayout(1, layout)
+    col_l: gl.constexpr = gl.SliceLayout(0, layout)
+    cols_l = col0 + gl.arange(0, HN, layout=col_l)
+    cols_r = cols_l + HN
+    if HAS_BIAS:
+        acc_l = acc_l + gl.load(bias_ptr + cols_l, mask=cols_l < N, other=0.0)[None, :]
+        acc_r = acc_r + gl.load(bias_ptr + cols_r, mask=cols_r < N, other=0.0)[None, :]
+    if HAS_SOFTCAP:
+        z_l = _tanh(acc_l * inv_softcap) * softcap_x_inv_t
+        z_r = _tanh(acc_r * inv_softcap) * softcap_x_inv_t
+    else:
+        z_l = acc_l * inv_temperature
+        z_r = acc_r * inv_temperature
+    if CAPTURE:
+        seg_base = row0.to(gl.int64) * CAP_TOPK
+        _fwd_capture_targets_lr(
+            z_l,
+            z_r,
+            cap_begin,
+            cap_end,
+            seg_base,
+            col0,
+            cap_perm_ptr,
+            cap_labels_ptr,
+            cap_out_ptr,
+            half * HM,
+            HM,
+            HN,
+            NUM_WARPS,
+            CAP_TOPK,
+            CAP_BLOCK_E,
+        )
+    z_l = z_l + gl.where(cols_l < N, 0.0, MASK_PENALTY)[None, :]
+    z_r = z_r + gl.where(cols_r < N, 0.0, MASK_PENALTY)[None, :]
+    row_max = gl.maximum(gl.max(z_l, axis=1), gl.max(z_r, axis=1))
+    p_l = gl.exp2((z_l - row_max[:, None]) * LOG2E)
+    p_r = gl.exp2((z_r - row_max[:, None]) * LOG2E)
+    s_l, w_l = gl.reduce((p_l, p_l * z_l), 1, _add_pair)
+    s_r, w_r = gl.reduce((p_r, p_r * z_r), 1, _add_pair)
+    rows = row0 + half * HM + gl.arange(0, HM, layout=row_l)
+    out = rows.to(gl.int64) * num_splits + pid_n
+    row_valid = rows < M
+    gl.store(pmax_ptr + out, row_max, mask=row_valid)
+    gl.store(psum_ptr + out, s_l + s_r, mask=row_valid)
+    gl.store(pwsum_ptr + out, w_l + w_r, mask=row_valid)
+
+
+@gluon.jit
 def _fwd_mainloop_kernel(
     h_ptr,
     w_ptr,
@@ -512,8 +850,6 @@ def _fwd_mainloop_kernel(
     mfma: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4, instr_shape=[32, 32, 16], transposed=True, warps_per_cta=[WARPS_M, WARPS_N]
     )
-    row_l: gl.constexpr = gl.SliceLayout(1, mfma)
-    col_l: gl.constexpr = gl.SliceLayout(0, mfma)
 
     num_pid_m = gl.cdiv(M, BLOCK_M)
     pid_m, pid_n = _tile_coords(gl.program_id(0), num_pid_m, num_splits, GROUP_M, NUM_XCDS)
@@ -523,7 +859,167 @@ def _fwd_mainloop_kernel(
         # Issued before the main loop so that their latency is hidden.
         cap_begin = gl.load(cap_off_ptr + pid_m * (num_splits + 1) + pid_n)
         cap_end = gl.load(cap_off_ptr + pid_m * (num_splits + 1) + pid_n + 1)
+    else:
+        cap_begin = 0
+        cap_end = 0
 
+    if NUM_BUFFERS == 6:
+        pp_l: gl.constexpr = gl.amd.AMDMFMALayout(
+            version=4, instr_shape=PP_INSTR, transposed=True, warps_per_cta=[WARPS_M, WARPS_N]
+        )
+        acc_tl, acc_tr, acc_bl, acc_br = _gemm_tile_pp(
+            h_ptr, w_ptr, row0, col0, M, N, K, BLOCK_M, BLOCK_N, WARPS_M, WARPS_N
+        )
+        for half in gl.static_range(2):
+            if half == 0:
+                acc_l = acc_tl
+                acc_r = acc_tr
+            else:
+                acc_l = acc_bl
+                acc_r = acc_br
+            if CAPTURE:
+                _fwd_pp_half(
+                    acc_l,
+                    acc_r,
+                    half,
+                    row0,
+                    col0,
+                    pid_n,
+                    bias_ptr,
+                    pmax_ptr,
+                    psum_ptr,
+                    pwsum_ptr,
+                    M,
+                    N,
+                    num_splits,
+                    inv_temperature,
+                    inv_softcap,
+                    softcap_x_inv_t,
+                    cap_begin,
+                    cap_end,
+                    cap_perm_ptr,
+                    cap_labels_ptr,
+                    cap_out_ptr,
+                    HAS_BIAS,
+                    HAS_SOFTCAP,
+                    BLOCK_M // 2,
+                    BLOCK_N // 2,
+                    WARPS_M * WARPS_N,
+                    pp_l,
+                    True,
+                    CAP_TOPK,
+                    CAP_BLOCK_E,
+                )
+            else:
+                _fwd_pp_half(
+                    acc_l,
+                    acc_r,
+                    half,
+                    row0,
+                    col0,
+                    pid_n,
+                    bias_ptr,
+                    pmax_ptr,
+                    psum_ptr,
+                    pwsum_ptr,
+                    M,
+                    N,
+                    num_splits,
+                    inv_temperature,
+                    inv_softcap,
+                    softcap_x_inv_t,
+                    0,
+                    0,
+                    cap_perm_ptr,
+                    cap_labels_ptr,
+                    cap_out_ptr,
+                    HAS_BIAS,
+                    HAS_SOFTCAP,
+                    BLOCK_M // 2,
+                    BLOCK_N // 2,
+                    WARPS_M * WARPS_N,
+                    pp_l,
+                    False,
+                    CAP_TOPK,
+                    CAP_BLOCK_E,
+                )
+    else:
+        _fwd_tile_epilogue(
+            h_ptr,
+            w_ptr,
+            bias_ptr,
+            pmax_ptr,
+            psum_ptr,
+            pwsum_ptr,
+            M,
+            N,
+            num_splits,
+            inv_temperature,
+            inv_softcap,
+            softcap_x_inv_t,
+            cap_perm_ptr,
+            cap_labels_ptr,
+            cap_out_ptr,
+            row0,
+            col0,
+            pid_n,
+            cap_begin,
+            cap_end,
+            K,
+            HAS_BIAS,
+            HAS_SOFTCAP,
+            BLOCK_M,
+            BLOCK_N,
+            BLOCK_K,
+            WARPS_M,
+            WARPS_N,
+            NUM_BUFFERS,
+            CAPTURE,
+            CAP_TOPK,
+            CAP_BLOCK_E,
+            mfma,
+        )
+
+
+@gluon.jit
+def _fwd_tile_epilogue(
+    h_ptr,
+    w_ptr,
+    bias_ptr,
+    pmax_ptr,
+    psum_ptr,
+    pwsum_ptr,
+    M,
+    N,
+    num_splits,
+    inv_temperature,
+    inv_softcap,
+    softcap_x_inv_t,
+    cap_perm_ptr,
+    cap_labels_ptr,
+    cap_out_ptr,
+    row0,
+    col0,
+    pid_n,
+    cap_begin,
+    cap_end,
+    K: gl.constexpr,
+    HAS_BIAS: gl.constexpr,
+    HAS_SOFTCAP: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    BLOCK_N: gl.constexpr,
+    BLOCK_K: gl.constexpr,
+    WARPS_M: gl.constexpr,
+    WARPS_N: gl.constexpr,
+    NUM_BUFFERS: gl.constexpr,
+    CAPTURE: gl.constexpr,
+    CAP_TOPK: gl.constexpr,
+    CAP_BLOCK_E: gl.constexpr,
+    mfma: gl.constexpr,
+):
+    """Single-accumulator main loop (NUM_BUFFERS 1/2/3/5) + forward epilogue of one tile."""
+    row_l: gl.constexpr = gl.SliceLayout(1, mfma)
+    col_l: gl.constexpr = gl.SliceLayout(0, mfma)
     acc = _gemm_tile(h_ptr, w_ptr, row0, col0, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, NUM_BUFFERS)
 
     cols = col0 + gl.arange(0, BLOCK_N, layout=col_l)
@@ -1055,7 +1551,58 @@ def _bwd_dlogits_kernel(
     row0 = pid_m * BLOCK_M
     col0 = vocab_offset + pid_n * BLOCK_N
 
-    if TRANS_OUT == 1:
+    if NUM_BUFFERS == 6:
+        gl.static_assert(TRANS_OUT != 1)
+        pp_l: gl.constexpr = gl.amd.AMDMFMALayout(
+            version=4, instr_shape=PP_INSTR, transposed=True, warps_per_cta=[WARPS_M, WARPS_N]
+        )
+        acc_tl, acc_tr, acc_bl, acc_br = _gemm_tile_pp(
+            h_ptr, w_ptr, row0, col0, M, N, K, BLOCK_M, BLOCK_N, WARPS_M, WARPS_N
+        )
+        # Each 128x128 quadrant is a sub-tile of the chunk: store column (2 * pid_n + q) * BLOCK_N / 2.
+        for q in gl.static_range(4):
+            if q == 0:
+                acc_q = acc_tl
+            elif q == 1:
+                acc_q = acc_tr
+            elif q == 2:
+                acc_q = acc_bl
+            else:
+                acc_q = acc_br
+            _bwd_dlogits_epilogue_n(
+                acc_q,
+                row0 + (q // 2) * (BLOCK_M // 2),
+                col0 + (q % 2) * (BLOCK_N // 2),
+                2 * pid_n + (q % 2),
+                labels_ptr,
+                bias_ptr,
+                lse_ptr,
+                mean_ptr,
+                glp_ptr,
+                glp_sum_ptr,
+                gent_ptr,
+                dl_ptr,
+                M,
+                N,
+                vocab_start,
+                dl_stride,
+                inv_temperature,
+                inv_softcap,
+                softcap_x_inv_t,
+                TOPK,
+                DENSE_LABELS,
+                HAS_LOGPROBS_GRAD,
+                HAS_ENTROPY_GRAD,
+                HAS_BIAS,
+                HAS_SOFTCAP,
+                BLOCK_M // 2,
+                BLOCK_N // 2,
+                gl.SliceLayout(1, pp_l),
+                gl.SliceLayout(0, pp_l),
+                TRANS_OUT == 2,
+                BUF_STORE,
+            )
+    elif TRANS_OUT == 1:
         gl.static_assert(BLOCK_M == BLOCK_N)
         acc = _gemm_tile(w_ptr, h_ptr, col0, row0, N, M, K, BLOCK_N, BLOCK_M, BLOCK_K, WARPS_M, WARPS_N, NUM_BUFFERS)
         _bwd_dlogits_epilogue_t(
@@ -1923,6 +2470,79 @@ def _is_this_file(llir: str) -> bool:
     return m is not None and os.path.realpath(os.path.join(m.group(2), m.group(1))) == _THIS_FILE
 
 
+def _pingpong_patch(lines, i: int, j: int):
+    """NUM_BUFFERS=6 main loop (block ``lines[i]`` .. its terminator ``lines[j]``): 8-wave ping-pong.
+
+    Waves 4..7 pass one extra CTA barrier before the loop and waves 0..3 one after it, so the two 4-wave
+    groups run the loop's (MFMA stage | memory stage) sequence one barrier apart. The workgroup fences
+    of the stage barriers are dropped (their release would wait vmcnt(0) on every in-flight direct-to-LDS
+    copy; the copies are ordered by the explicit async waits, which keep their barrier and lgkmcnt(0)),
+    and every barrier is a full scheduling fence so no MFMA crosses a stage boundary.
+    Returns the patched line list, or None if the block does not have the expected shape."""
+    mh = re.match(r"^(\d+):\s+; preds = (.*)$", lines[i])
+    H = mh.group(1)
+    preds = [x.strip()[1:] for x in mh.group(2).split(",") if x.strip() != "%" + H]
+    mt = re.match(r"\s*br i1 (%\S+), label %(\S+), label %([^,\s]+)(,.*)?$", lines[j])
+    if len(preds) != 1 or mt is None or H not in (mt.group(2), mt.group(3)):
+        return None
+    P = preds[0]
+    E = mt.group(3) if mt.group(2) == H else mt.group(2)
+    body = []
+    for ln in lines[i + 1 : j]:
+        if ln.lstrip().startswith('fence syncscope("workgroup")'):
+            continue
+        if "@llvm.amdgcn.s.barrier()" in ln:
+            body += [
+                "  call void @llvm.amdgcn.sched.barrier(i32 0)",
+                ln,
+                "  call void @llvm.amdgcn.sched.barrier(i32 0)",
+            ]
+        else:
+            body.append(ln.replace(f", %{P} ]", ", %pp_pre_join ]") if " phi " in ln else ln)
+    term = lines[j].replace(f"label %{E}", "label %pp_exit_chk")
+    exit_blk = [
+        "pp_exit_chk:",
+        "  %pp_t2 = call i32 @llvm.amdgcn.workitem.id.x()",
+        "  %pp_c2 = icmp ult i32 %pp_t2, 256",
+        "  br i1 %pp_c2, label %pp_exit_bar, label %pp_exit_join",
+        "pp_exit_bar:",
+        "  call void @llvm.amdgcn.s.barrier()",
+        "  br label %pp_exit_join",
+        "pp_exit_join:",
+        f"  br label %{E}",
+    ]
+    out = lines[: i + 1] + body + [term] + exit_blk + lines[j + 1 :]
+    found_e = found_p = False
+    for k in range(len(out)):
+        if not found_e and re.match(rf"^{E}:\s+; preds = ", out[k]):
+            out[k] = out[k].replace(f"%{H}", "%pp_exit_join")
+            q = k + 1
+            while " phi " in out[q]:
+                out[q] = out[q].replace(f", %{H} ]", ", %pp_exit_join ]")
+                q += 1
+            found_e = True
+        if not found_p and re.match(rf"^{P}:", out[k]):
+            q = k + 1
+            while not out[q].lstrip().startswith("br "):
+                q += 1
+            if out[q].strip() != f"br label %{H}" and not out[q].strip().startswith(f"br label %{H},"):
+                return None
+            out[q : q + 1] = [
+                "  %pp_t1 = call i32 @llvm.amdgcn.workitem.id.x()",
+                "  %pp_c1 = icmp uge i32 %pp_t1, 256",
+                "  br i1 %pp_c1, label %pp_pre_bar, label %pp_pre_join",
+                "pp_pre_bar:",
+                "  call void @llvm.amdgcn.s.barrier()",
+                "  br label %pp_pre_join",
+                "pp_pre_join:",
+                f"  br label %{H}",
+            ]
+            found_p = True
+    if not (found_e and found_p):
+        return None
+    return out
+
+
 def _mainloop_sched_patch(llir: str) -> str:
     """Append the interleave schedule to the (unique, self-looping) K-loop block of the GEMM kernels."""
     if GEMM_MAINLOOP_SCHED != "interleave":
@@ -1939,6 +2559,25 @@ def _mainloop_sched_patch(llir: str) -> str:
         while j < len(lines) and not lines[j].lstrip().startswith("br "):
             j += 1
         body = lines[i:j]
+        # NUM_BUFFERS=6 (8 waves, 256x256x64, 2x-unrolled): 8 x (16 MFMA 16x16x32 + 2 copies), 16 barriers.
+        if (
+            sum("@llvm.amdgcn.mfma.f32.16x16x32" in b for b in body) == 128
+            and sum("@llvm.amdgcn.s.barrier()" in b for b in body) == 16
+            and sum("@llvm.amdgcn.raw.ptr.buffer.load.lds" in b for b in body) == 16
+        ):
+            out = _pingpong_patch(lines, i, j)
+            if out is None:
+                return llir
+            res = "\n".join(out)
+            for decl in (
+                "declare void @llvm.amdgcn.sched.barrier(i32 immarg)",
+                "declare i32 @llvm.amdgcn.workitem.id.x()",
+                "declare void @llvm.amdgcn.s.barrier()",
+            ):
+                name = decl.split("@")[1].split("(")[0]
+                if not re.search(r"declare [^\n]*@" + re.escape(name) + r"\(", res):
+                    res += "\n" + decl + "\n"
+            return res
         n_mfma = sum("@llvm.amdgcn.mfma.f32.32x32x16" in b for b in body)
         n_dsr = sum(" load " in b and "addrspace(3)" in b for b in body)
         n_dsw = sum(b.lstrip().startswith("store ") and "addrspace(3)" in b for b in body)
@@ -1964,7 +2603,7 @@ _PREV_STAGES_HOOK = knobs.runtime.add_stages_inspection_hook
 def _stages_hook(*args):
     if not args:
         key, hsh = ("", "") if _PREV_STAGES_HOOK is None else _PREV_STAGES_HOOK()
-        tag = f"lce_gluon_mainloop_sched_v2_{GEMM_MAINLOOP_SCHED}_{XBAR_ASYNC_VARIANT}_{_THIS_FILE}"
+        tag = f"lce_gluon_mainloop_sched_v3pp_{GEMM_MAINLOOP_SCHED}_{XBAR_ASYNC_VARIANT}_{_THIS_FILE}"
         return key + tag, hashlib.sha256((hsh + tag).encode()).hexdigest()
     if _PREV_STAGES_HOOK is not None:
         _PREV_STAGES_HOOK(*args)
