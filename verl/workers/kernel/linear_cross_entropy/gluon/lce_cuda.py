@@ -22,13 +22,16 @@ Structure (all kernels are ``@gluon.jit``; every public factory returns a launch
   by the LLVM-IR stages hook at the end of this file (scoped to this file's GEMM kernels).
   ``_gemm_tile`` keeps the older ``NUM_BUFFERS`` 1/2/3/5 main loops (32x32x16 MFMA) as alternatives.
 * ``linear_cross_entropy_fwd_mainloop``: GEMM tile + epilogue (bias, softcap, 1/T) + per-row online
-  softmax partials (max, sum exp, sum exp*z) per vocab tile -> ``[M, num_splits]``.
-* ``linear_cross_entropy_fwd_target_logits``: gather-dot of the label logits (any topk).
+  softmax partials (max m, sum exp(z - m), sum exp(z - m) * (z - m)) per vocab tile -> ``[M, num_splits]``,
+  and the target logits captured from the same fp32 tile (so ``z_target <= max`` holds exactly).
 * ``linear_cross_entropy_fwd_local_reduce`` / ``_finalize_local`` / ``_prepare_reduce`` /
-  ``_finalize``: split merge and TP glue (same semantics as the TileLang backend).
+  ``_finalize``: split merge and TP glue. Outputs are kept as separate ``(max, sum_exp, mean - max)``
+  (no ``lse = max + log(sum_exp)``, which cancels catastrophically under large logit offsets):
+  ``logprob = min(z_t - max, 0) - log(sum_exp)``, ``entropy = log(sum_exp) - (mean - max)``.
 * ``linear_cross_entropy_bwd_dlogits``: GEMM tile recompute + softmax/entropy gradient epilogue
   (one-hot label term in-epilogue for small topk) -> bf16 dlogits chunk.
-* ``linear_cross_entropy_bwd_label_scatter``: sparse one-hot label term for large topk.
+* ``linear_cross_entropy_bwd_label_scatter``: label columns (complete fp32 dlogit incl. the one-hot term)
+  stored over the dense bf16 dlogits.
 * ``transpose_cast``: ``dst = src.T.to(dst.dtype)`` for the (optional) transposed fp32 dH accumulator.
 
 Tunables live in the ``*_CONFIG`` dicts below (tile sizes, waves, rasterization).
@@ -74,6 +77,11 @@ PP_INSTR = gl.constexpr([16, 16, 32])
 # Largest topk whose one-hot label term is folded into the dlogits epilogue (unrolled compare);
 # larger topk uses the sparse label scatter kernel.
 BWD_DENSE_LABEL_MAX_TOPK = 8
+# Largest topk whose forward target logits are captured by the per-row compare in the mainloop
+# epilogue; larger topk uses the bucketed LDS-staged gather (both read the same fp32 tile as max/sum).
+# Measured fwd mainloop at M=65536, V=129280, H=5120 (MI350X; no capture 79.0 ms): topk=1 per-row
+# compare 79.7-80.0 ms vs gather 84.0 ms; topk=2/4/8 per-row 86.6/90.2/96.5 ms vs gather 83.3/82.9/82.4 ms.
+FWD_CAPTURE_ROWS_MAX_TOPK = int(os.environ.get("VERL_LCE_GLUON_CAPTURE_ROWS_MAX_TOPK", "1"))
 # Extra Triton-AMD compile options for the two GEMM kernels (e.g. ``schedule_hint``, ``waves_per_eu``).
 FWD_COMPILE_OPTIONS: dict = {}
 BWD_COMPILE_OPTIONS: dict = {}
@@ -99,6 +107,16 @@ def fwd_vocab_tile() -> int:
 def fwd_row_tile() -> int:
     """Row tile height of the forward mainloop."""
     return FWD_CONFIG["BLOCK_M"]
+
+
+def fwd_capture_mode(topk: int) -> int:
+    """Target-logit capture of the forward epilogue: 2 = per-row compare (small topk), 1 = bucketed gather."""
+    return 2 if (topk <= FWD_CAPTURE_ROWS_MAX_TOPK and FWD_CONFIG["NUM_BUFFERS"] == 6) else 1
+
+
+def fwd_capture_row_tile(topk: int) -> int:
+    """Row granularity of the capture's ``tile_offsets`` (half tiles for the per-row compare)."""
+    return FWD_CONFIG["BLOCK_M"] // 2 if fwd_capture_mode(topk) == 2 else FWD_CONFIG["BLOCK_M"]
 
 
 def bwd_vocab_tile() -> int:
@@ -640,6 +658,8 @@ def _fwd_capture_targets(
 ):
     """Write the target logits of this (row tile, vocab tile) from the fp32 ``z`` tile.
 
+    ``col0`` is the GLOBAL vocab id of the tile's first column (``labels`` hold global ids).
+
     The tile's entries are ``perm[seg_base + e_begin : seg_base + e_end]``: indices ``lp`` local to the
     row tile's ``[BLOCK_M, TOPK]`` label block (flat index ``seg_base + lp`` into ``labels`` / ``out``,
     row ``lp // TOPK`` in the tile). The fp32 tile does not fit in LDS, so it is split (a register
@@ -736,6 +756,39 @@ def _fwd_capture_targets_lr(
 
 
 @gluon.jit
+def _fwd_capture_targets_rows(
+    z_l,
+    z_r,
+    rows,
+    row_valid,
+    tile_col0,
+    tile_cols,
+    labels_ptr,
+    out_ptr,
+    TOPK: gl.constexpr,
+    HN: gl.constexpr,
+    col_l: gl.constexpr,
+):
+    """Small-topk target capture (only called for 128-row halves that hold at least one entry, per the
+    host bucketing): per label slot, a per-row compare against the tile's columns.
+
+    ``tile_col0`` is the global vocab id of the left quadrant's column 0 and ``tile_cols`` the number of
+    valid (in-shard) columns of the ``2 * HN`` wide tile. Each hit row gets exactly the fp32 ``z`` value
+    (a masked row sum with a single non-zero term), i.e. the same value the row max/sum were built from.
+    """
+    cols = gl.arange(0, HN, layout=col_l)
+    rows64 = gl.where(row_valid, rows, 0).to(gl.int64) * TOPK
+    for q in gl.static_range(TOPK):
+        lab = gl.load(labels_ptr + rows64 + q, mask=row_valid, other=-1) - tile_col0
+        hit = row_valid & (lab >= 0) & (lab < tile_cols)
+        lab = gl.where(hit, lab, -1).to(gl.int32)
+        sel = gl.where(cols[None, :] == lab[:, None], z_l, 0.0) + gl.where(
+            (cols + HN)[None, :] == lab[:, None], z_r, 0.0
+        )
+        gl.store(out_ptr + rows64 + q, gl.sum(sel, axis=1), mask=hit)
+
+
+@gluon.jit
 def _fwd_pp_half(
     acc_l,
     acc_r,
@@ -758,6 +811,7 @@ def _fwd_pp_half(
     cap_perm_ptr,
     cap_labels_ptr,
     cap_out_ptr,
+    vocab_start,
     HAS_BIAS: gl.constexpr,
     HAS_SOFTCAP: gl.constexpr,
     HM: gl.constexpr,
@@ -768,11 +822,20 @@ def _fwd_pp_half(
     CAP_TOPK: gl.constexpr,
     CAP_BLOCK_E: gl.constexpr,
 ):
-    """Forward epilogue of one 128-row half (left + right quadrants) of a NUM_BUFFERS=6 tile."""
+    """Forward epilogue of one 128-row half (left + right quadrants) of a NUM_BUFFERS=6 tile.
+
+    Partials per row: tile max ``m``, ``sum exp(z - m)`` and ``sum exp(z - m) * (z - m)`` (the
+    weighted sum relative to the tile max, so large common logit offsets do not cancel).
+    ``CAPTURE``: 0 none, 1 bucketed LDS-staged gather (``_fwd_capture_targets_lr``, entries
+    ``[cap_begin, cap_end)``), 2 per-row compare (``_fwd_capture_targets_rows``, small topk; ``cap_end`` =
+    number of entries in this half).
+    """
     row_l: gl.constexpr = gl.SliceLayout(1, layout)
     col_l: gl.constexpr = gl.SliceLayout(0, layout)
     cols_l = col0 + gl.arange(0, HN, layout=col_l)
     cols_r = cols_l + HN
+    rows = row0 + half * HM + gl.arange(0, HM, layout=row_l)
+    row_valid = rows < M
     if HAS_BIAS:
         acc_l = acc_l + gl.load(bias_ptr + cols_l, mask=cols_l < N, other=0.0)[None, :]
         acc_r = acc_r + gl.load(bias_ptr + cols_r, mask=cols_r < N, other=0.0)[None, :]
@@ -782,7 +845,7 @@ def _fwd_pp_half(
     else:
         z_l = acc_l * inv_temperature
         z_r = acc_r * inv_temperature
-    if CAPTURE:
+    if CAPTURE == 1:
         seg_base = row0.to(gl.int64) * CAP_TOPK
         _fwd_capture_targets_lr(
             z_l,
@@ -790,7 +853,7 @@ def _fwd_pp_half(
             cap_begin,
             cap_end,
             seg_base,
-            col0,
+            vocab_start + col0,
             cap_perm_ptr,
             cap_labels_ptr,
             cap_out_ptr,
@@ -801,16 +864,31 @@ def _fwd_pp_half(
             CAP_TOPK,
             CAP_BLOCK_E,
         )
+    elif CAPTURE == 2:
+        if cap_end > 0:
+            _fwd_capture_targets_rows(
+                z_l,
+                z_r,
+                rows,
+                row_valid,
+                vocab_start + col0,
+                gl.minimum(N - col0, 2 * HN),
+                cap_labels_ptr,
+                cap_out_ptr,
+                CAP_TOPK,
+                HN,
+                col_l,
+            )
     z_l = z_l + gl.where(cols_l < N, 0.0, MASK_PENALTY)[None, :]
     z_r = z_r + gl.where(cols_r < N, 0.0, MASK_PENALTY)[None, :]
     row_max = gl.maximum(gl.max(z_l, axis=1), gl.max(z_r, axis=1))
-    p_l = gl.exp2((z_l - row_max[:, None]) * LOG2E)
-    p_r = gl.exp2((z_r - row_max[:, None]) * LOG2E)
-    s_l, w_l = gl.reduce((p_l, p_l * z_l), 1, _add_pair)
-    s_r, w_r = gl.reduce((p_r, p_r * z_r), 1, _add_pair)
-    rows = row0 + half * HM + gl.arange(0, HM, layout=row_l)
+    d_l = z_l - row_max[:, None]
+    d_r = z_r - row_max[:, None]
+    p_l = gl.exp2(d_l * LOG2E)
+    p_r = gl.exp2(d_r * LOG2E)
+    s_l, w_l = gl.reduce((p_l, p_l * d_l), 1, _add_pair)
+    s_r, w_r = gl.reduce((p_r, p_r * d_r), 1, _add_pair)
     out = rows.to(gl.int64) * num_splits + pid_n
-    row_valid = rows < M
     gl.store(pmax_ptr + out, row_max, mask=row_valid)
     gl.store(psum_ptr + out, s_l + s_r, mask=row_valid)
     gl.store(pwsum_ptr + out, w_l + w_r, mask=row_valid)
@@ -834,6 +912,7 @@ def _fwd_mainloop_kernel(
     cap_perm_ptr,
     cap_labels_ptr,
     cap_out_ptr,
+    vocab_start,
     K: gl.constexpr,
     HAS_BIAS: gl.constexpr,
     HAS_SOFTCAP: gl.constexpr,
@@ -845,7 +924,7 @@ def _fwd_mainloop_kernel(
     GROUP_M: gl.constexpr,
     NUM_XCDS: gl.constexpr,
     NUM_BUFFERS: gl.constexpr,
-    CAPTURE: gl.constexpr = False,
+    CAPTURE: gl.constexpr = 0,
     CAP_TOPK: gl.constexpr = 1,
     CAP_BLOCK_E: gl.constexpr = 512,
 ):
@@ -857,13 +936,24 @@ def _fwd_mainloop_kernel(
     pid_m, pid_n = _tile_coords(gl.program_id(0), num_pid_m, num_splits, GROUP_M, NUM_XCDS)
     row0 = pid_m * BLOCK_M
     col0 = pid_n * BLOCK_N
-    if CAPTURE:
-        # Issued before the main loop so that their latency is hidden.
+    # Issued before the main loop so that their latency is hidden.
+    if CAPTURE == 1:
         cap_begin = gl.load(cap_off_ptr + pid_m * (num_splits + 1) + pid_n)
         cap_end = gl.load(cap_off_ptr + pid_m * (num_splits + 1) + pid_n + 1)
     else:
         cap_begin = 0
         cap_end = 0
+    if CAPTURE == 2:
+        # Entry counts per 128-row half tile (the offsets are bucketed at BLOCK_M / 2 rows).
+        num_half_tiles = gl.cdiv(M, BLOCK_M // 2)
+        h1_ok = 2 * pid_m + 1 < num_half_tiles
+        off0 = cap_off_ptr + (2 * pid_m) * (num_splits + 1) + pid_n
+        off1 = off0 + (num_splits + 1)
+        cap_hits0 = gl.load(off0 + 1) - gl.load(off0)
+        cap_hits1 = gl.load(off1 + 1, mask=h1_ok, other=0) - gl.load(off1, mask=h1_ok, other=0)
+    else:
+        cap_hits0 = 0
+        cap_hits1 = 0
 
     if NUM_BUFFERS == 6:
         pp_l: gl.constexpr = gl.amd.AMDMFMALayout(
@@ -879,72 +969,44 @@ def _fwd_mainloop_kernel(
             else:
                 acc_l = acc_bl
                 acc_r = acc_br
-            if CAPTURE:
-                _fwd_pp_half(
-                    acc_l,
-                    acc_r,
-                    half,
-                    row0,
-                    col0,
-                    pid_n,
-                    bias_ptr,
-                    pmax_ptr,
-                    psum_ptr,
-                    pwsum_ptr,
-                    M,
-                    N,
-                    num_splits,
-                    inv_temperature,
-                    inv_softcap,
-                    softcap_x_inv_t,
-                    cap_begin,
-                    cap_end,
-                    cap_perm_ptr,
-                    cap_labels_ptr,
-                    cap_out_ptr,
-                    HAS_BIAS,
-                    HAS_SOFTCAP,
-                    BLOCK_M // 2,
-                    BLOCK_N // 2,
-                    WARPS_M * WARPS_N,
-                    pp_l,
-                    True,
-                    CAP_TOPK,
-                    CAP_BLOCK_E,
-                )
-            else:
-                _fwd_pp_half(
-                    acc_l,
-                    acc_r,
-                    half,
-                    row0,
-                    col0,
-                    pid_n,
-                    bias_ptr,
-                    pmax_ptr,
-                    psum_ptr,
-                    pwsum_ptr,
-                    M,
-                    N,
-                    num_splits,
-                    inv_temperature,
-                    inv_softcap,
-                    softcap_x_inv_t,
-                    0,
-                    0,
-                    cap_perm_ptr,
-                    cap_labels_ptr,
-                    cap_out_ptr,
-                    HAS_BIAS,
-                    HAS_SOFTCAP,
-                    BLOCK_M // 2,
-                    BLOCK_N // 2,
-                    WARPS_M * WARPS_N,
-                    pp_l,
-                    False,
-                    CAP_TOPK,
-                    CAP_BLOCK_E,
-                )
+            if CAPTURE == 2:
+                if half == 0:
+                    cap_end = cap_hits0
+                else:
+                    cap_end = cap_hits1
+            _fwd_pp_half(
+                acc_l,
+                acc_r,
+                half,
+                row0,
+                col0,
+                pid_n,
+                bias_ptr,
+                pmax_ptr,
+                psum_ptr,
+                pwsum_ptr,
+                M,
+                N,
+                num_splits,
+                inv_temperature,
+                inv_softcap,
+                softcap_x_inv_t,
+                cap_begin,
+                cap_end,
+                cap_perm_ptr,
+                cap_labels_ptr,
+                cap_out_ptr,
+                vocab_start,
+                HAS_BIAS,
+                HAS_SOFTCAP,
+                BLOCK_M // 2,
+                BLOCK_N // 2,
+                WARPS_M * WARPS_N,
+                pp_l,
+                CAPTURE,
+                CAP_TOPK,
+                CAP_BLOCK_E,
+            )
     else:
         _fwd_tile_epilogue(
             h_ptr,
@@ -962,6 +1024,7 @@ def _fwd_mainloop_kernel(
             cap_perm_ptr,
             cap_labels_ptr,
             cap_out_ptr,
+            vocab_start,
             row0,
             col0,
             pid_n,
@@ -1000,6 +1063,7 @@ def _fwd_tile_epilogue(
     cap_perm_ptr,
     cap_labels_ptr,
     cap_out_ptr,
+    vocab_start,
     row0,
     col0,
     pid_n,
@@ -1019,7 +1083,8 @@ def _fwd_tile_epilogue(
     CAP_BLOCK_E: gl.constexpr,
     mfma: gl.constexpr,
 ):
-    """Single-accumulator main loop (NUM_BUFFERS 1/2/3/5) + forward epilogue of one tile."""
+    """Single-accumulator main loop (NUM_BUFFERS 1/2/3/5) + forward epilogue of one tile (``CAPTURE`` 0 or 1)."""
+    gl.static_assert(CAPTURE != 2)
     row_l: gl.constexpr = gl.SliceLayout(1, mfma)
     col_l: gl.constexpr = gl.SliceLayout(0, mfma)
     acc = _gemm_tile(h_ptr, w_ptr, row0, col0, M, N, K, BLOCK_M, BLOCK_N, BLOCK_K, WARPS_M, WARPS_N, NUM_BUFFERS)
@@ -1033,13 +1098,13 @@ def _fwd_tile_epilogue(
         z = _tanh(acc * inv_softcap) * softcap_x_inv_t
     else:
         z = acc * inv_temperature
-    if CAPTURE:
+    if CAPTURE == 1:
         _fwd_capture_targets(
             z,
             cap_begin,
             cap_end,
             row0.to(gl.int64) * CAP_TOPK,
-            col0,
+            vocab_start + col0,
             cap_perm_ptr,
             cap_labels_ptr,
             cap_out_ptr,
@@ -1053,11 +1118,11 @@ def _fwd_tile_epilogue(
     # and p * z stays 0 (no inf * 0), with a single add per element instead of a select.
     z = z + gl.where(col_valid, 0.0, MASK_PENALTY)[None, :]
     row_max = gl.max(z, axis=1)
-    p = gl.exp2((z - row_max[:, None]) * LOG2E)
-    pz = p * z
-    # One two-operand reduction: each element's p and p*z are folded in the same pass, so the
+    d = z - row_max[:, None]
+    p = gl.exp2(d * LOG2E)
+    # One two-operand reduction: each element's p and p*(z - max) are folded in the same pass, so the
     # probability tile never has to stay live next to the logits tile.
-    row_sum, row_wsum = gl.reduce((p, pz), 1, _add_pair)
+    row_sum, row_wsum = gl.reduce((p, p * d), 1, _add_pair)
 
     rows = row0 + gl.arange(0, BLOCK_M, layout=row_l)
     out = rows.to(gl.int64) * num_splits + pid_n
@@ -1068,9 +1133,10 @@ def _fwd_tile_epilogue(
 
 
 def linear_cross_entropy_fwd_mainloop(N: int, K: int, HAS_BIAS: bool = False, HAS_SOFTCAP: bool = False, **overrides):
-    """Return ``launch(hidden, weight, bias_fp32, inv_t, inv_softcap, softcap, pmax, psum, pwsum)``.
+    """Return ``launch(hidden, weight, bias_fp32, inv_t, inv_softcap, softcap, pmax, psum, pwsum, capture=None)``.
 
-    ``num_splits = cdiv(N, BLOCK_N)`` must match the partial buffers' second dimension.
+    ``num_splits = cdiv(N, BLOCK_N)`` must match the partial buffers' second dimension. Partials per
+    (row, vocab tile): max ``m``, ``sum exp(z - m)``, ``sum exp(z - m) * (z - m)``.
     """
     opts = {**FWD_COMPILE_OPTIONS, **overrides.pop("compile_options", {})}
     cfg = {**FWD_CONFIG, **overrides}
@@ -1079,17 +1145,24 @@ def linear_cross_entropy_fwd_mainloop(N: int, K: int, HAS_BIAS: bool = False, HA
     num_splits = triton.cdiv(N, cfg["BLOCK_N"])
 
     def launch(hidden, weight, bias, inv_temperature, inv_softcap, softcap, pmax, psum, pwsum, capture=None):
-        """``capture = (tile_offsets, perm, labels, out)`` fuses the target-logit capture (see
-        ``_fwd_capture_targets``; ``tile_offsets`` is ``[cdiv(M, BLOCK_M), num_splits + 1]``)."""
+        """``capture = (tile_offsets, perm, labels, out, vocab_start)`` writes the target logits ``out``
+        [M, topk] from the fp32 logits tile (see ``_fwd_capture_targets``; ``tile_offsets`` is
+        ``[cdiv(M, BLOCK_M), num_splits + 1]`` over this shard's local vocab tiles, ``labels`` are global
+        ids, ``vocab_start`` the shard's first global id). Labels outside the shard are not written."""
         M = hidden.shape[0]
         assert pmax.shape == (M, num_splits)
         grid = (triton.cdiv(M, cfg["BLOCK_M"]) * num_splits,)
         if capture is None:
-            cap_args = (pmax, pmax, pmax, pmax)
+            cap_args = (pmax, pmax, pmax, pmax, 0)
             cap_kw = {}
         else:
-            cap_args = tuple(capture)
-            cap_kw = dict(CAPTURE=True, CAP_TOPK=capture[2].shape[1])
+            tile_offsets, perm, labels, out, vocab_start = capture
+            topk = labels.shape[1]
+            mode = fwd_capture_mode(topk)
+            assert mode == 1 or cfg["NUM_BUFFERS"] == 6
+            assert tile_offsets.shape[0] == triton.cdiv(M, cfg["BLOCK_M"] // (2 if mode == 2 else 1))
+            cap_args = (tile_offsets, perm, labels, out, int(vocab_start))
+            cap_kw = dict(CAPTURE=mode, CAP_TOPK=topk)
         return _fwd_mainloop_kernel[grid](
             hidden,
             weight,
@@ -1117,101 +1190,6 @@ def linear_cross_entropy_fwd_mainloop(N: int, K: int, HAS_BIAS: bool = False, HA
 
 
 # ----------------------------------------------------------------------------------------------
-# Forward target logits (gather-dot)
-# ----------------------------------------------------------------------------------------------
-@gluon.jit
-def _fwd_target_logits_kernel(
-    h_ptr,
-    w_ptr,
-    labels_ptr,
-    bias_ptr,
-    out_ptr,
-    num_pairs,
-    N,
-    vocab_start,
-    inv_temperature,
-    inv_softcap,
-    softcap_x_inv_t,
-    K: gl.constexpr,
-    TOPK: gl.constexpr,
-    HAS_BIAS: gl.constexpr,
-    HAS_SOFTCAP: gl.constexpr,
-    BLOCK_P: gl.constexpr,
-    BLOCK_K: gl.constexpr,
-    NUM_WARPS: gl.constexpr,
-):
-    """``out[p] = z(row(p), labels[p])`` for flat (row, k) pairs, 0 for labels outside this rank."""
-    VEC: gl.constexpr = 8
-    TK: gl.constexpr = BLOCK_K // VEC
-    layout: gl.constexpr = gl.BlockedLayout([1, VEC], [64 // TK, TK], [NUM_WARPS, 1], [1, 0])
-    pair_l: gl.constexpr = gl.SliceLayout(1, layout)
-    k_l: gl.constexpr = gl.SliceLayout(0, layout)
-
-    pairs = gl.program_id(0) * BLOCK_P + gl.arange(0, BLOCK_P, layout=pair_l)
-    pair_valid = pairs < num_pairs
-    label = gl.load(labels_ptr + pairs, mask=pair_valid, other=0) - vocab_start
-    valid = pair_valid & (label >= 0) & (label < N)
-    label = gl.where(valid, label, 0)
-    rows = gl.where(pair_valid, pairs // TOPK, 0)
-    h_rows = h_ptr + rows.to(gl.int64)[:, None] * K
-    w_rows = w_ptr + label.to(gl.int64)[:, None] * K
-    offs_k = gl.arange(0, BLOCK_K, layout=k_l)[None, :]
-    mask = valid[:, None]
-    acc = gl.full([BLOCK_P, BLOCK_K], 0.0, gl.float32, layout=layout)
-    for k0 in range(0, K, BLOCK_K):
-        h = gl.load(h_rows + (k0 + offs_k), mask=mask, other=0.0)
-        w = gl.load(w_rows + (k0 + offs_k), mask=mask, other=0.0)
-        acc += h.to(gl.float32) * w.to(gl.float32)
-    raw = gl.sum(acc, axis=1)
-    if HAS_BIAS:
-        raw += gl.load(bias_ptr + label, mask=valid, other=0.0)
-    if HAS_SOFTCAP:
-        z = _tanh(raw * inv_softcap) * softcap_x_inv_t
-    else:
-        z = raw * inv_temperature
-    gl.store(out_ptr + pairs, gl.where(valid, z, 0.0), mask=pair_valid)
-
-
-def linear_cross_entropy_fwd_target_logits(N: int, K: int, topk: int, HAS_BIAS=False, HAS_SOFTCAP=False, num_warps=8):
-    """Return ``launch(hidden, weight, labels, bias_fp32, inv_t, inv_softcap, softcap, vocab_start, out)``.
-
-    ``labels`` [M, topk] (int32/int64, global ids), ``out`` [M, topk] fp32 (scaled logits ``z``).
-    """
-    block_k = 512
-    while K % block_k:
-        block_k //= 2
-    assert block_k >= 64, f"hidden size {K} must be a multiple of 64"
-    block_p = num_warps * (64 // (block_k // 8)) * 2
-
-    def launch(hidden, weight, labels, bias, inv_temperature, inv_softcap, softcap, vocab_start, out):
-        num_pairs = labels.numel()
-        grid = (triton.cdiv(num_pairs, block_p),)
-        _fwd_target_logits_kernel[grid](
-            hidden,
-            weight,
-            labels,
-            bias,
-            out,
-            num_pairs,
-            N,
-            int(vocab_start),
-            float(inv_temperature),
-            float(inv_softcap),
-            float(softcap) * float(inv_temperature),
-            K=K,
-            TOPK=topk,
-            HAS_BIAS=HAS_BIAS,
-            HAS_SOFTCAP=HAS_SOFTCAP,
-            BLOCK_P=block_p,
-            BLOCK_K=block_k,
-            NUM_WARPS=num_warps,
-            num_warps=num_warps,
-        )
-
-    return launch
-
-
-# ----------------------------------------------------------------------------------------------
 # Split merge / finalize / TP glue
 # ----------------------------------------------------------------------------------------------
 _RED_BLOCK_R = 16
@@ -1231,7 +1209,11 @@ def _merge_splits(
     BLOCK_S: gl.constexpr,
     layout: gl.constexpr,
 ):
-    """Online merge of the per-split (max, sum, weighted sum) of ``rows`` (SliceLayout(1, layout))."""
+    """Online merge of the per-split (max, sum, weighted sum) of ``rows`` (SliceLayout(1, layout)).
+
+    Every split's ``sum`` and ``wsum = sum exp(z - m) * (z - m)`` are relative to its own max ``m``; the
+    result is relative to the merged max ``M``: ``wsum_M = sum_j e^(m_j - M) * (wsum_j + (m_j - M) * sum_j)``.
+    """
     row_l: gl.constexpr = gl.SliceLayout(1, layout)
     s_l: gl.constexpr = gl.SliceLayout(0, layout)
     run_max = gl.full([BLOCK_R], float("-inf"), gl.float32, layout=row_l)
@@ -1248,10 +1230,12 @@ def _merge_splits(
         new_max = gl.maximum(run_max, gl.max(pm, axis=1))
         # Guard rows whose max is still -inf (only masked rows): avoid (-inf) - (-inf).
         safe_max = gl.where(new_max == float("-inf"), 0.0, new_max)
-        coef = gl.where(mask, gl.exp2((pm - safe_max[:, None]) * LOG2E), 0.0)
-        rescale = gl.exp2((run_max - safe_max) * LOG2E)
+        delta = gl.where(mask, pm - safe_max[:, None], 0.0)
+        coef = gl.where(mask, gl.exp2(delta * LOG2E), 0.0)
+        run_delta = gl.where(run_max == float("-inf"), 0.0, run_max - safe_max)
+        rescale = gl.exp2(run_delta * LOG2E)
+        run_wsum = (run_wsum + run_delta * run_sum) * rescale + gl.sum((pw + delta * ps) * coef, axis=1)
         run_sum = run_sum * rescale + gl.sum(ps * coef, axis=1)
-        run_wsum = run_wsum * rescale + gl.sum(pw * coef, axis=1)
         run_max = new_max
     return run_max, run_sum, run_wsum
 
@@ -1311,7 +1295,8 @@ def _fwd_finalize_local_kernel(
     target_ptr,
     logprobs_ptr,
     entropy_ptr,
-    lse_ptr,
+    max_ptr,
+    sum_ptr,
     mean_ptr,
     M,
     num_splits,
@@ -1324,12 +1309,13 @@ def _fwd_finalize_local_kernel(
     rows = gl.program_id(0) * BLOCK_R + gl.arange(0, BLOCK_R, layout=gl.SliceLayout(1, layout))
     row_valid = rows < M
     m, s, w = _merge_splits(pmax_ptr, psum_ptr, pwsum_ptr, rows, row_valid, num_splits, BLOCK_R, BLOCK_S, layout)
-    lse = m + gl.log(s)
-    mean = w / s
-    gl.store(lse_ptr + rows, lse, mask=row_valid)
-    gl.store(mean_ptr + rows, mean, mask=row_valid)
-    gl.store(entropy_ptr + rows, lse - mean, mask=row_valid)
-    _store_logprobs(target_ptr, logprobs_ptr, rows, row_valid, lse, TOPK, 0, TOPK, BLOCK_S, layout)
+    log_s = gl.log(s)
+    mean_shift = w / s  # mean - max (<= 0)
+    gl.store(max_ptr + rows, m, mask=row_valid)
+    gl.store(sum_ptr + rows, s, mask=row_valid)
+    gl.store(mean_ptr + rows, mean_shift, mask=row_valid)
+    gl.store(entropy_ptr + rows, log_s - mean_shift, mask=row_valid)
+    _store_logprobs(target_ptr, logprobs_ptr, rows, row_valid, m, log_s, TOPK, 0, TOPK, BLOCK_S, layout)
 
 
 @gluon.jit
@@ -1338,7 +1324,8 @@ def _store_logprobs(
     logprobs_ptr,
     rows,
     row_valid,
-    lse,
+    row_max,
+    log_sum,
     TOPK: gl.constexpr,
     SRC_OFF: gl.constexpr,
     SRC_STRIDE: gl.constexpr,
@@ -1351,13 +1338,26 @@ def _store_logprobs(
         mask = row_valid[:, None] & (q < TOPK)[None, :]
         r64 = rows.to(gl.int64)[:, None]
         t = gl.load(src_ptr + r64 * SRC_STRIDE + SRC_OFF + q[None, :], mask=mask, other=0.0)
-        gl.store(logprobs_ptr + r64 * TOPK + q[None, :], t - lse[:, None], mask=mask)
+        # z_t <= max holds by construction (same fp32 tile); the clamp is only a safety net.
+        lp = gl.minimum(t - row_max[:, None], 0.0) - log_sum[:, None]
+        gl.store(logprobs_ptr + r64 * TOPK + q[None, :], lp, mask=mask)
 
 
 def linear_cross_entropy_fwd_finalize_local(num_splits: int, topk: int):
-    """Return ``launch(pmax, psum, pwsum, target_logits, logprobs, entropy, lse, mean_logits)`` (TP=1)."""
+    """Return ``launch(pmax, psum, pwsum, target_logits, logprobs, entropy, max_logits, sum_exp, mean_shift)``
+    (TP=1; ``mean_shift`` = softmax-weighted mean logit minus ``max_logits``)."""
 
-    def launch(partial_max, partial_sum, partial_weighted_sum, target_logits, logprobs, entropy, lse, mean_logits):
+    def launch(
+        partial_max,
+        partial_sum,
+        partial_weighted_sum,
+        target_logits,
+        logprobs,
+        entropy,
+        max_logits,
+        sum_exp,
+        mean_shift,
+    ):
         M = partial_max.shape[0]
         _fwd_finalize_local_kernel[(triton.cdiv(M, _RED_BLOCK_R),)](
             partial_max,
@@ -1366,8 +1366,9 @@ def linear_cross_entropy_fwd_finalize_local(num_splits: int, topk: int):
             target_logits,
             logprobs,
             entropy,
-            lse,
-            mean_logits,
+            max_logits,
+            sum_exp,
+            mean_shift,
             M,
             num_splits,
             TOPK=topk,
@@ -1399,16 +1400,14 @@ def _fwd_prepare_reduce_kernel(
     row_valid = rows < M
     lm = gl.load(local_max_ptr + rows, mask=row_valid, other=0.0)
     gm = gl.load(global_max_ptr + rows, mask=row_valid, other=0.0)
-    scale = gl.exp2((lm - gm) * LOG2E)
+    delta = lm - gm
+    scale = gl.exp2(delta * LOG2E)
+    ls = gl.load(local_sum_ptr + rows, mask=row_valid, other=0.0)
+    lw = gl.load(local_wsum_ptr + rows, mask=row_valid, other=0.0)
     r64 = rows.to(gl.int64)
-    gl.store(
-        reduced_ptr + r64 * (TOPK + 2), gl.load(local_sum_ptr + rows, mask=row_valid, other=0.0) * scale, mask=row_valid
-    )
-    gl.store(
-        reduced_ptr + r64 * (TOPK + 2) + 1,
-        gl.load(local_wsum_ptr + rows, mask=row_valid, other=0.0) * scale,
-        mask=row_valid,
-    )
+    # Rescale the local (sum, weighted sum) from the local max to the global max.
+    gl.store(reduced_ptr + r64 * (TOPK + 2), ls * scale, mask=row_valid)
+    gl.store(reduced_ptr + r64 * (TOPK + 2) + 1, (lw + delta * ls) * scale, mask=row_valid)
     q_l: gl.constexpr = gl.SliceLayout(0, layout)
     for q0 in gl.static_range(0, TOPK, BLOCK_Q):
         q = q0 + gl.arange(0, BLOCK_Q, layout=q_l)
@@ -1418,7 +1417,11 @@ def _fwd_prepare_reduce_kernel(
 
 
 def linear_cross_entropy_fwd_prepare_reduce(topk: int):
-    """Return ``launch(local_max, global_max, local_sum, local_wsum, target_logits, reduced[M, topk+2])``."""
+    """Return ``launch(local_max, global_max, local_sum, local_wsum, target_logits, reduced[M, topk+2])``.
+
+    ``reduced[:, 0]`` / ``[:, 1]`` = sum / weighted sum relative to ``global_max``; ``[:, 2:]`` = target
+    logits (0 for labels outside this shard), to be all-reduced (SUM) across the TP ranks.
+    """
 
     def launch(local_max, global_max, local_sum, local_weighted_sum, target_logits, reduced):
         M = local_max.shape[0]
@@ -1446,7 +1449,7 @@ def _fwd_finalize_kernel(
     reduced_ptr,
     logprobs_ptr,
     entropy_ptr,
-    lse_ptr,
+    sum_ptr,
     mean_ptr,
     M,
     TOPK: gl.constexpr,
@@ -1461,26 +1464,27 @@ def _fwd_finalize_kernel(
     gm = gl.load(global_max_ptr + rows, mask=row_valid, other=0.0)
     s = gl.load(reduced_ptr + r64 * (TOPK + 2), mask=row_valid, other=1.0)
     w = gl.load(reduced_ptr + r64 * (TOPK + 2) + 1, mask=row_valid, other=0.0)
-    lse = gm + gl.log(s)
-    mean = w / s
-    gl.store(lse_ptr + rows, lse, mask=row_valid)
-    gl.store(mean_ptr + rows, mean, mask=row_valid)
-    gl.store(entropy_ptr + rows, lse - mean, mask=row_valid)
-    _store_logprobs(reduced_ptr, logprobs_ptr, rows, row_valid, lse, TOPK, 2, TOPK + 2, BLOCK_Q, layout)
+    log_s = gl.log(s)
+    mean_shift = w / s
+    gl.store(sum_ptr + rows, s, mask=row_valid)
+    gl.store(mean_ptr + rows, mean_shift, mask=row_valid)
+    gl.store(entropy_ptr + rows, log_s - mean_shift, mask=row_valid)
+    _store_logprobs(reduced_ptr, logprobs_ptr, rows, row_valid, gm, log_s, TOPK, 2, TOPK + 2, BLOCK_Q, layout)
 
 
 def linear_cross_entropy_fwd_finalize(topk: int):
-    """Return ``launch(global_max, reduced, logprobs, entropy, lse, mean_logits)`` (TP > 1)."""
+    """Return ``launch(global_max, reduced, logprobs, entropy, sum_exp, mean_shift)`` (TP > 1; the row max
+    to save for the backward is ``global_max`` itself)."""
 
-    def launch(global_max, reduced, logprobs, entropy, lse, mean_logits):
+    def launch(global_max, reduced, logprobs, entropy, sum_exp, mean_shift):
         M = global_max.shape[0]
         _fwd_finalize_kernel[(triton.cdiv(M, _RED_BLOCK_R),)](
             global_max,
             reduced,
             logprobs,
             entropy,
-            lse,
-            mean_logits,
+            sum_exp,
+            mean_shift,
             M,
             TOPK=topk,
             BLOCK_R=_RED_BLOCK_R,
@@ -1496,12 +1500,48 @@ def linear_cross_entropy_fwd_finalize(topk: int):
 # Backward dlogits recompute
 # ----------------------------------------------------------------------------------------------
 @gluon.jit
+def _bwd_row_consts(
+    rows_c,
+    max_ptr,
+    sum_ptr,
+    mean_ptr,
+    glp_sum_ptr,
+    gent_ptr,
+    HAS_LOGPROBS_GRAD: gl.constexpr,
+    HAS_ENTROPY_GRAD: gl.constexpr,
+    BLOCK_M: gl.constexpr,
+    layout: gl.constexpr,
+):
+    """Per-row constants of the dlogits epilogues: ``(max, a, b)`` with ``grad = e * (a - b * d)``.
+
+    ``d = z - max``, ``e = exp(d)``, ``prob = e / sum_exp`` (no ``lse = max + log(sum_exp)``, which
+    cancels under large logit offsets). With ``mean - z = mean_shift - d``:
+    ``grad = prob * (-sum_q g_q + g_ent * (mean - z))``, so ``a = (-sum_q g_q + g_ent * mean_shift) / sum_exp``
+    and ``b = g_ent / sum_exp`` (``1 / sum_exp`` folded into the per-row constants).
+    """
+    row_max = gl.load(max_ptr + rows_c)
+    inv_sum = 1.0 / gl.load(sum_ptr + rows_c)
+    if HAS_LOGPROBS_GRAD:
+        a = -gl.load(glp_sum_ptr + rows_c)
+    else:
+        a = gl.full([BLOCK_M], 0.0, gl.float32, layout=layout)
+    if HAS_ENTROPY_GRAD:
+        g_ent = gl.load(gent_ptr + rows_c)
+        a = a + g_ent * gl.load(mean_ptr + rows_c)
+        g_ent = g_ent * inv_sum
+    else:
+        g_ent = a
+    return row_max, a * inv_sum, g_ent
+
+
+@gluon.jit
 def _bwd_dlogits_kernel(
     h_ptr,
     w_ptr,
     labels_ptr,
     bias_ptr,
-    lse_ptr,
+    max_ptr,
+    sum_ptr,
     mean_ptr,
     glp_ptr,
     glp_sum_ptr,
@@ -1539,8 +1579,9 @@ def _bwd_dlogits_kernel(
     ``TRANS_OUT``: the tile is computed with swapped operands (``weight @ hidden.T``, vocab along the
     MFMA rows) and stored to the transposed ``[chunk, M]`` dlogits (``dl_stride`` = its row stride).
 
-    dz = p * (-g_sum + g_ent * (mean - z)) (+ g_q at each label q when DENSE_LABELS), chained through
-    1/T and the softcap tanh. ``DENSE_LABELS == 0`` leaves the one-hot term to the scatter kernel.
+    dz = p * (-g_sum + g_ent * (mean - z)) with p = exp(z - max) / sum_exp (+ g_q at each label q when
+    DENSE_LABELS), chained through 1/T and the softcap tanh. ``DENSE_LABELS == 0`` leaves the label
+    columns to the scatter kernel (which overwrites them with their complete fp32 dlogit).
     """
     mfma: gl.constexpr = gl.amd.AMDMFMALayout(
         version=4, instr_shape=[32, 32, 16], transposed=True, warps_per_cta=[WARPS_M, WARPS_N]
@@ -1578,7 +1619,8 @@ def _bwd_dlogits_kernel(
                 2 * pid_n + (q % 2),
                 labels_ptr,
                 bias_ptr,
-                lse_ptr,
+                max_ptr,
+                sum_ptr,
                 mean_ptr,
                 glp_ptr,
                 glp_sum_ptr,
@@ -1614,7 +1656,8 @@ def _bwd_dlogits_kernel(
             pid_n,
             labels_ptr,
             bias_ptr,
-            lse_ptr,
+            max_ptr,
+            sum_ptr,
             mean_ptr,
             glp_ptr,
             glp_sum_ptr,
@@ -1647,7 +1690,8 @@ def _bwd_dlogits_kernel(
             pid_n,
             labels_ptr,
             bias_ptr,
-            lse_ptr,
+            max_ptr,
+            sum_ptr,
             mean_ptr,
             glp_ptr,
             glp_sum_ptr,
@@ -1683,7 +1727,8 @@ def _bwd_dlogits_epilogue_n(
     pid_n,
     labels_ptr,
     bias_ptr,
-    lse_ptr,
+    max_ptr,
+    sum_ptr,
     mean_ptr,
     glp_ptr,
     glp_sum_ptr,
@@ -1715,16 +1760,9 @@ def _bwd_dlogits_epilogue_n(
     cols = gl.arange(0, BLOCK_N, layout=col_l)
     col_valid = col0 + cols < N
 
-    # Per-row constants: prob = exp2(z * log2e - lse * log2e); grad = prob * (a + b * z) with
-    # a = -sum_q g_q + g_ent * mean and b = -g_ent.
-    lse2 = gl.load(lse_ptr + rows_c) * LOG2E
-    if HAS_LOGPROBS_GRAD:
-        a = -gl.load(glp_sum_ptr + rows_c)
-    else:
-        a = gl.full([BLOCK_M], 0.0, gl.float32, layout=row_l)
-    if HAS_ENTROPY_GRAD:
-        g_ent = gl.load(gent_ptr + rows_c)
-        a = a + g_ent * gl.load(mean_ptr + rows_c)
+    row_max, a, g_ent = _bwd_row_consts(
+        rows_c, max_ptr, sum_ptr, mean_ptr, glp_sum_ptr, gent_ptr, HAS_LOGPROBS_GRAD, HAS_ENTROPY_GRAD, BLOCK_M, row_l
+    )
 
     if HAS_BIAS:
         acc = acc + gl.load(bias_ptr + col0 + cols, mask=col_valid, other=0.0)[None, :]
@@ -1735,11 +1773,12 @@ def _bwd_dlogits_epilogue_n(
         z = t * softcap_x_inv_t
     else:
         z = acc * inv_temperature
-    p = gl.exp2(z * LOG2E - lse2[:, None])
+    d = z - row_max[:, None]
+    e = gl.exp2(d * LOG2E)
     if HAS_ENTROPY_GRAD:
-        g = p * (a[:, None] - g_ent[:, None] * z)
+        g = e * (a[:, None] - g_ent[:, None] * d)
     else:
-        g = p * a[:, None]
+        g = e * a[:, None]
     if DENSE_LABELS > 0:
         tile_start = vocab_start + col0
         for q in gl.static_range(DENSE_LABELS):
@@ -1776,7 +1815,8 @@ def _bwd_dlogits_epilogue_t(
     pid_n,
     labels_ptr,
     bias_ptr,
-    lse_ptr,
+    max_ptr,
+    sum_ptr,
     mean_ptr,
     glp_ptr,
     glp_sum_ptr,
@@ -1807,14 +1847,9 @@ def _bwd_dlogits_epilogue_t(
     cols = gl.arange(0, BLOCK_N, layout=row_l)
     col_valid = col0 + cols < N
 
-    lse2 = gl.load(lse_ptr + rows_c) * LOG2E
-    if HAS_LOGPROBS_GRAD:
-        a = -gl.load(glp_sum_ptr + rows_c)
-    else:
-        a = gl.full([BLOCK_M], 0.0, gl.float32, layout=col_l)
-    if HAS_ENTROPY_GRAD:
-        g_ent = gl.load(gent_ptr + rows_c)
-        a = a + g_ent * gl.load(mean_ptr + rows_c)
+    row_max, a, g_ent = _bwd_row_consts(
+        rows_c, max_ptr, sum_ptr, mean_ptr, glp_sum_ptr, gent_ptr, HAS_LOGPROBS_GRAD, HAS_ENTROPY_GRAD, BLOCK_M, col_l
+    )
 
     if HAS_BIAS:
         acc = acc + gl.load(bias_ptr + col0 + cols, mask=col_valid, other=0.0)[:, None]
@@ -1824,11 +1859,12 @@ def _bwd_dlogits_epilogue_t(
         z = t * softcap_x_inv_t
     else:
         z = acc * inv_temperature
-    p = gl.exp2(z * LOG2E - lse2[None, :])
+    d = z - row_max[None, :]
+    e = gl.exp2(d * LOG2E)
     if HAS_ENTROPY_GRAD:
-        g = p * (a[None, :] - g_ent[None, :] * z)
+        g = e * (a[None, :] - g_ent[None, :] * d)
     else:
-        g = p * a[None, :]
+        g = e * a[None, :]
     if DENSE_LABELS > 0:
         tile_start = vocab_start + col0
         for q in gl.static_range(DENSE_LABELS):
@@ -1855,8 +1891,8 @@ def linear_cross_entropy_bwd_dlogits(
     TRANS_OUT: int = 0,
     **overrides,
 ):
-    """Return ``launch(hidden, weight, labels, bias_fp32, lse, mean_logits, grad_logprobs, grad_logprobs_sum,
-    grad_entropy, inv_t, inv_softcap, softcap, vocab_start, vocab_offset, num_cols, dlogits)``.
+    """Return ``launch(hidden, weight, labels, bias_fp32, max_logits, sum_exp, mean_shift, grad_logprobs,
+    grad_logprobs_sum, grad_entropy, inv_t, inv_softcap, softcap, vocab_start, vocab_offset, num_cols, dlogits)``.
 
     ``TRANS_OUT``: ``dlogits`` is the transposed ``[>= num_cols, M]`` chunk (row ``j`` = vocab ``vocab_offset + j``).
 
@@ -1876,8 +1912,9 @@ def linear_cross_entropy_bwd_dlogits(
         weight,
         labels,
         bias,
-        lse,
-        mean_logits,
+        max_logits,
+        sum_exp,
+        mean_shift,
         grad_logprobs,
         grad_logprobs_sum,
         grad_entropy,
@@ -1899,8 +1936,9 @@ def linear_cross_entropy_bwd_dlogits(
             weight,
             labels,
             bias,
-            lse,
-            mean_logits,
+            max_logits,
+            sum_exp,
+            mean_shift,
             grad_logprobs,
             grad_logprobs_sum,
             grad_entropy,
@@ -2012,7 +2050,8 @@ def _bwd_dlogits_epilogue_kernel(
     x_ptr,
     labels_ptr,
     bias_ptr,
-    lse_ptr,
+    max_ptr,
+    sum_ptr,
     mean_ptr,
     glp_ptr,
     glp_sum_ptr,
@@ -2055,14 +2094,9 @@ def _bwd_dlogits_epilogue_kernel(
 
     x = gl.load(x_ptr + rows64[:, None] * x_stride + cols[None, :], mask=mask, other=0.0)
 
-    lse2 = gl.load(lse_ptr + rows_c) * LOG2E
-    if HAS_LOGPROBS_GRAD:
-        a = -gl.load(glp_sum_ptr + rows_c)
-    else:
-        a = gl.full([BLOCK_M], 0.0, gl.float32, layout=row_l)
-    if HAS_ENTROPY_GRAD:
-        g_ent = gl.load(gent_ptr + rows_c)
-        a = a + g_ent * gl.load(mean_ptr + rows_c)
+    row_max, a, g_ent = _bwd_row_consts(
+        rows_c, max_ptr, sum_ptr, mean_ptr, glp_sum_ptr, gent_ptr, HAS_LOGPROBS_GRAD, HAS_ENTROPY_GRAD, BLOCK_M, row_l
+    )
 
     if HAS_BIAS:
         x = x + gl.load(bias_ptr + bias_offset + cols, mask=col_valid, other=0.0)[None, :]
@@ -2071,11 +2105,12 @@ def _bwd_dlogits_epilogue_kernel(
         z = t * softcap_x_inv_t
     else:
         z = x * inv_temperature
-    p = gl.exp2(z * LOG2E - lse2[:, None])
+    d = z - row_max[:, None]
+    e = gl.exp2(d * LOG2E)
     if HAS_ENTROPY_GRAD:
-        g = p * (a[:, None] - g_ent[:, None] * z)
+        g = e * (a[:, None] - g_ent[:, None] * d)
     else:
-        g = p * a[:, None]
+        g = e * a[:, None]
     if DENSE_LABELS > 0:
         for q in gl.static_range(DENSE_LABELS):
             lab = (gl.load(labels_ptr + rows64 * TOPK + q) - label_offset).to(gl.int32)
@@ -2108,8 +2143,8 @@ def linear_cross_entropy_bwd_dlogits_epilogue(
     DENSE_LABELS: bool = True,
     **overrides,
 ):
-    """Return ``launch(logits, labels, bias_fp32, lse, mean_logits, grad_logprobs, grad_logprobs_sum, grad_entropy,
-    inv_t, inv_softcap, softcap, vocab_start, vocab_offset, dlogits)``.
+    """Return ``launch(logits, labels, bias_fp32, max_logits, sum_exp, mean_shift, grad_logprobs, grad_logprobs_sum,
+    grad_entropy, inv_t, inv_softcap, softcap, vocab_start, vocab_offset, dlogits)``.
 
     ``logits`` [M, w] are the raw fp32 ``hidden @ weight[vocab_offset:vocab_offset + w].T``; writes the
     bf16 dlogits for those ``w`` columns into ``dlogits`` [M, >= w] (unit column stride).
@@ -2125,8 +2160,9 @@ def linear_cross_entropy_bwd_dlogits_epilogue(
         logits,
         labels,
         bias,
-        lse,
-        mean_logits,
+        max_logits,
+        sum_exp,
+        mean_shift,
         grad_logprobs,
         grad_logprobs_sum,
         grad_entropy,
@@ -2144,8 +2180,9 @@ def linear_cross_entropy_bwd_dlogits_epilogue(
             logits,
             labels,
             bias,
-            lse,
-            mean_logits,
+            max_logits,
+            sum_exp,
+            mean_shift,
             grad_logprobs,
             grad_logprobs_sum,
             grad_entropy,
@@ -2200,12 +2237,12 @@ def _bwd_label_scatter_kernel(
     col = gl.load(cols_ptr + idx, mask=mask, other=0) - vocab_offset
     val = gl.load(vals_ptr + idx, mask=mask, other=0.0)
     ptrs = dl_ptr + row.to(gl.int64) * dl_stride + col
-    cur = gl.load(ptrs, mask=mask, other=0.0)
-    gl.store(ptrs, (cur.to(gl.float32) + val).to(dl_ptr.dtype.element_ty), mask=mask)
+    gl.store(ptrs, val.to(dl_ptr.dtype.element_ty), mask=mask)
 
 
 def linear_cross_entropy_bwd_label_scatter(block=1024, num_warps=4):
-    """Return ``launch(rows, cols, vals, start, end, vocab_offset, dlogits)``: ``dlogits[r, c - off] += v``.
+    """Return ``launch(rows, cols, vals, start, end, vocab_offset, dlogits)``: ``dlogits[r, c - off] = v``
+    (``v`` = the complete fp32 dlogit of a label column, overwriting the dense epilogue's value).
 
     The (row, col) entries in ``[start, end)`` must be unique (the host deduplicates per row), so no
     atomics are needed.
@@ -2237,6 +2274,11 @@ def _bwd_label_dedup_kernel(
     labels_ptr,
     glp_ptr,
     tgt_ptr,
+    max_ptr,
+    sum_ptr,
+    mean_ptr,
+    glp_sum_ptr,
+    gent_ptr,
     cols_ptr,
     vals_ptr,
     M,
@@ -2248,10 +2290,15 @@ def _bwd_label_dedup_kernel(
     BLOCK_R: gl.constexpr,
     BLOCK_Q: gl.constexpr,
     HAS_SOFTCAP: gl.constexpr,
+    HAS_ENTROPY_GRAD: gl.constexpr,
     NUM_WARPS: gl.constexpr,
 ):
     """Per-row label dedup without sorting: entry q keeps its local column iff no q' < q has the same
-    label, with value sum_{q': label_q' == label_q} g_q' * dz/draw; other entries get ``vocab_size``."""
+    label; other entries get ``vocab_size``. The value is the COMPLETE dlogit of that column in fp32,
+    ``(sum_{q': label_q' == label_q} g_q' + p_t * (-sum_q g_q + g_ent * (mean - z_t))) * dz/draw`` with
+    ``p_t = exp(z_t - max) / sum_exp`` from the forward target logit ``z_t``, which the scatter kernel
+    stores over the bf16 dense dlogit (adding ``+g`` to an already bf16-rounded ``-p * g`` would lose
+    ``1 - p_t`` on confident tokens)."""
     layout: gl.constexpr = gl.BlockedLayout([1, BLOCK_Q // 64], [1, 64], [NUM_WARPS, 1], [1, 0])
     rows = gl.program_id(0) * BLOCK_R + gl.arange(0, BLOCK_R, layout=gl.SliceLayout(1, layout))
     q = gl.arange(0, BLOCK_Q, layout=gl.SliceLayout(0, layout))
@@ -2269,8 +2316,29 @@ def _bwd_label_dedup_kernel(
         eq = lab == lq[:, None]
         acc = acc + gl.where(eq, gq[:, None], 0.0)
         dup = dup | (eq & (q[None, :] > qp)).to(gl.int32)
+    # Dense softmax/entropy term of the target column (same math as the dlogits epilogues).
+    rows_c = gl.minimum(rows, M - 1)
+    row_max, a, b = _bwd_row_consts(
+        rows_c,
+        max_ptr,
+        sum_ptr,
+        mean_ptr,
+        glp_sum_ptr,
+        gent_ptr,
+        True,
+        HAS_ENTROPY_GRAD,
+        BLOCK_R,
+        gl.SliceLayout(1, layout),
+    )
+    z_t = gl.load(tgt_ptr + offs, mask=mask, other=0.0)
+    d = gl.minimum(z_t - row_max[:, None], 0.0)
+    e = gl.exp2(d * LOG2E)
+    if HAS_ENTROPY_GRAD:
+        acc = acc + e * (a[:, None] - b[:, None] * d)
+    else:
+        acc = acc + e * a[:, None]
     if HAS_SOFTCAP:
-        t = gl.load(tgt_ptr + offs, mask=mask, other=0.0) * temp_over_softcap
+        t = z_t * temp_over_softcap
         acc = acc * ((1.0 - t * t) * inv_temperature)
     else:
         acc = acc * inv_temperature
@@ -2279,8 +2347,13 @@ def _bwd_label_dedup_kernel(
     gl.store(vals_ptr + offs, acc, mask=mask)
 
 
-def label_dedup_rows(labels, grad_logprobs, target_logits, vocab_start, vocab_size, temperature, softcap):
-    """Gluon equivalent of the sort-based per-row dedup: returns (int32 cols, fp32 vals), both [M, topk]."""
+def label_dedup_rows(labels, grad_logprobs, target_logits, vocab_start, vocab_size, temperature, softcap, row_stats):
+    """Gluon equivalent of the sort-based per-row dedup: returns (int32 cols, fp32 vals), both [M, topk].
+
+    ``row_stats = (max_logits, sum_exp, mean_shift, grad_logprobs_sum, grad_entropy or None)``; ``vals``
+    are complete fp32 dlogits of the label columns (see ``_bwd_label_dedup_kernel``).
+    """
+    max_logits, sum_exp, mean_shift, grad_logprobs_sum, grad_entropy = row_stats
     M, topk = labels.shape
     cols = torch.empty((M, topk), dtype=torch.int32, device=labels.device)
     vals = torch.empty((M, topk), dtype=torch.float32, device=labels.device)
@@ -2290,6 +2363,11 @@ def label_dedup_rows(labels, grad_logprobs, target_logits, vocab_start, vocab_si
         labels,
         grad_logprobs,
         target_logits,
+        max_logits,
+        sum_exp,
+        mean_shift,
+        grad_logprobs_sum,
+        grad_entropy if grad_entropy is not None else max_logits,
         cols,
         vals,
         M,
@@ -2301,6 +2379,7 @@ def label_dedup_rows(labels, grad_logprobs, target_logits, vocab_start, vocab_si
         BLOCK_R=block_r,
         BLOCK_Q=block_q,
         HAS_SOFTCAP=softcap is not None,
+        HAS_ENTROPY_GRAD=grad_entropy is not None,
         NUM_WARPS=nw,
         num_warps=nw,
     )
@@ -2328,15 +2407,15 @@ def _bwd_label_scatter_rows_kernel(
     val = gl.load(vals_ptr + idx, mask=mask, other=0.0)
     row = idx // TOPK
     ptrs = dl_ptr + row.to(gl.int64) * dl_stride + (col - col_lo)
-    cur = gl.load(ptrs, mask=mask, other=0.0)
-    gl.store(ptrs, (cur.to(gl.float32) + val).to(dl_ptr.dtype.element_ty), mask=mask)
+    gl.store(ptrs, val.to(dl_ptr.dtype.element_ty), mask=mask)
 
 
 def linear_cross_entropy_bwd_label_scatter_rows(topk: int, block=1024, num_warps=4):
     """Return ``launch(cols, vals, col_lo, col_hi, dlogits)``.
 
     For every flat entry ``i`` of the row-major [M, topk] ``cols``/``vals`` with ``col_lo <= cols[i] < col_hi``:
-    ``dlogits[i // topk, cols[i] - col_lo] += vals[i]``.
+    ``dlogits[i // topk, cols[i] - col_lo] = vals[i]`` (complete fp32 label-column dlogits, see
+    ``_bwd_label_dedup_kernel``).
 
     Entries of a row must have unique columns (deduplicated); out-of-range entries are skipped, so the
     same unsorted entry list serves every vocab chunk (no global chunk sort, no host sync).

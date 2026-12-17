@@ -13,16 +13,21 @@
 # limitations under the License.
 """Host flow of the Triton Gluon ``linear_cross_entropy`` backend (AMD CDNA4 / gfx950).
 
-Forward: target logits (captured in the mainloop epilogue for topk >= 16 at TP=1, otherwise a
-gather-dot kernel) -> fused MFMA GEMM + online-softmax partials per 256-wide vocab tile -> split
-merge/finalize (TP: local reduce -> all_reduce MAX -> rescale+pack -> all_reduce SUM -> finalize).
-Full [M, V] logits are never materialized.
+Forward: fused MFMA GEMM + online-softmax partials per 256-wide vocab tile, with the target logits
+captured from the same fp32 logits tile in the epilogue (any topk, any TP size; labels outside this
+rank's vocab shard stay 0 and are combined by the TP all_reduce) -> split merge/finalize (TP: local
+reduce -> all_reduce MAX -> rescale+pack -> all_reduce SUM -> finalize). The row statistics are kept
+as separate (max, sum_exp, mean - max): logprobs = min(z_t - max, 0) - log(sum_exp) and
+entropy = log(sum_exp) - (mean - max), never forming lse = max + log(sum_exp) (catastrophic fp32
+cancellation under large logit offsets). Full [M, V] logits are never materialized.
 
 Backward: per vocab chunk (16384 wide at large M, see ``_LARGE_M_VOCAB_CHUNK``), the Gluon kernel
 recomputes the logits tile and writes bf16 dlogits into one reused [M, chunk] scratch; the one-hot
-label term is added by a per-row dedup + scatter kernel pair (``_FUSED_DENSE_LABELS`` folds it into
-the epilogue instead for topk <= 8). dH accumulates in fp32 through rocBLAS (row-major accumulator by
-default), dW = dlogits^T @ hidden through hipBLASLt. Requires hidden_size % 128 == 0.
+label columns are then overwritten with their complete fp32 dlogit (one-hot term + softmax/entropy
+term from the forward target logit and the saved (max, sum_exp, mean - max)) by a per-row dedup +
+scatter kernel pair, so ``1 - p_t`` survives the bf16 cast on confident tokens (``_FUSED_DENSE_LABELS``
+folds the one-hot term into the fp32 epilogue instead for topk <= 8). dH accumulates in fp32 through
+rocBLAS (row-major accumulator by default), dW = dlogits^T @ hidden through hipBLASLt. Requires hidden_size % 128 == 0.
 """
 
 import contextlib
@@ -52,9 +57,6 @@ _LARGE_M_VOCAB_CHUNK = int(os.environ.get("VERL_LCE_GLUON_BWD_CHUNK", "16384"))
 _DH_TRANSPOSED_ACCUM = _env_flag("VERL_LCE_GLUON_DH_TRANSPOSED", False)
 # Route the fp32-output dH GEMM through rocBLAS (hipBLASLt blocks the host on bf16 x bf16 -> fp32).
 _FP32_OUT_ROCBLAS = _env_flag("VERL_LCE_GLUON_DH_ROCBLAS", True)
-# Smallest topk whose target logits are captured in the forward mainloop epilogue (below it the
-# separate gather-dot kernel is cheaper than the bucketing + LDS staging).
-_FWD_CAPTURE_MIN_TOPK = 16
 
 # Backward logits recompute at large M: "fused" = Gluon GEMM tile + softmax-grad epilogue
 # (_bwd_dlogits_kernel), "vendor" = per-sub-chunk vendor fp32-out GEMM (torch.mm) into a reused fp32
@@ -254,8 +256,8 @@ def _bucket_target_entries(labels, vocab_size, block_m, block_n, num_splits):
     One segmented sort per ``block_m``-row tile of the ``[M, topk]`` labels by vocab tile. Returns
     ``(tile_offsets int64 [num_row_tiles, num_splits + 1], perm int64 [num_row_tiles, block_m * topk])``:
     the entries of tile ``(t, j)`` are ``perm[t, tile_offsets[t, j]:tile_offsets[t, j + 1]]``, indices
-    into the row tile's flattened ``[block_m, topk]`` label block. Labels outside ``[0, vocab_size)``
-    are dropped (their target logit stays 0).
+    into the row tile's flattened ``[block_m, topk]`` label block. ``labels`` are LOCAL vocab ids (global
+    id minus the shard's ``vocab_start``); labels outside ``[0, vocab_size)`` are dropped (target logit stays 0).
     """
     num_tokens, topk = labels.shape
     num_row_tiles = (num_tokens + block_m - 1) // block_m
@@ -270,31 +272,69 @@ def _bucket_target_entries(labels, vocab_size, block_m, block_n, num_splits):
     return tile_offsets, perm
 
 
-def _build_label_scatter_entries(
-    labels, grad_logprobs, target_logits, vocab_start, vocab_size, vocab_chunk, num_chunks, temperature, softcap
-):
-    """Deduplicated (row, local col, value) one-hot label entries grouped by backward vocab chunk.
+def _complete_label_dlogits(g, z, row_stats, temperature, softcap):
+    """Complete fp32 dlogits of label columns: ``(g + p_t * (-sum_q g_q + g_ent * (mean - z_t))) * dz/draw``.
 
-    ``value = sum_{q: label_q == col} g_q * dz/draw`` (``1/T``, or ``(1 - tanh^2)/T`` with softcap,
-    recovered from the forward target logit). Returns int32 rows, int32 cols, fp32 values sorted
-    by chunk and the host list of per-chunk ``[start, end)`` offsets.
+    ``g`` [M, k] = summed grad_logprobs of each (deduplicated) label column, ``z`` [M, k] its forward
+    target logit; ``row_stats = (max_logits, sum_exp, mean_shift, grad_logprobs_sum, grad_entropy or None)``.
+    These values overwrite the bf16 dense dlogits of the label columns (adding ``+g`` to a bf16-rounded
+    ``-p * g`` would lose ``1 - p_t`` on confident tokens).
     """
-    num_tokens, topk = labels.shape
+    max_logits, sum_exp, mean_shift, grad_logprobs_sum, grad_entropy = row_stats
+    d = (z - max_logits[:, None]).clamp(max=0.0)
+    e = torch.exp(d)
+    inv_sum = 1.0 / sum_exp
+    a = -grad_logprobs_sum
+    if grad_entropy is not None:
+        a = a + grad_entropy * mean_shift
+        vals = g + e * ((a * inv_sum)[:, None] - (grad_entropy * inv_sum)[:, None] * d)
+    else:
+        vals = g + e * (a * inv_sum)[:, None]
+    if softcap is not None:
+        t = z * (temperature / softcap)
+        return vals * ((1.0 - t * t) / temperature)
+    return vals * (1.0 / temperature)
+
+
+def _dedup_label_rows(labels, grad_logprobs, target_logits, vocab_start, vocab_size, temperature, softcap, row_stats):
+    """Per-row sort-based dedup: (int64 local cols [M, topk] with ``vocab_size`` for unused / other-rank
+    slots, fp32 complete label-column dlogits [M, topk])."""
     local = labels - vocab_start
     valid = (local >= 0) & (local < vocab_size)
     local = torch.where(valid, local, vocab_size)
     sorted_cols, order = torch.sort(local, dim=1)
-    vals = torch.gather(grad_logprobs, 1, order)
-    if softcap is not None:
-        t = torch.gather(target_logits, 1, order) * (temperature / softcap)
-        vals = vals * ((1.0 - t * t) / temperature)
-    else:
-        vals = vals * (1.0 / temperature)
+    g = torch.gather(grad_logprobs, 1, order)
+    z = torch.gather(target_logits, 1, order)
     head = torch.ones_like(sorted_cols, dtype=torch.bool)
-    head[:, 1:] = sorted_cols[:, 1:] != sorted_cols[:, :-1]
+    torch.ne(sorted_cols[:, 1:], sorted_cols[:, :-1], out=head[:, 1:])
     seg = torch.cumsum(head, dim=1) - 1
-    dedup_vals = torch.zeros_like(vals).scatter_add_(1, seg, vals)
+    dedup_g = torch.zeros_like(g).scatter_add_(1, seg, g)
+    dedup_z = torch.zeros_like(z).scatter_(1, seg, z)
     dedup_cols = torch.full_like(sorted_cols, vocab_size).scatter_(1, seg, sorted_cols)
+    return dedup_cols, _complete_label_dlogits(dedup_g, dedup_z, row_stats, temperature, softcap)
+
+
+def _build_label_scatter_entries(
+    labels,
+    grad_logprobs,
+    target_logits,
+    vocab_start,
+    vocab_size,
+    vocab_chunk,
+    num_chunks,
+    temperature,
+    softcap,
+    row_stats,
+):
+    """Deduplicated (row, local col, value) label-column entries grouped by backward vocab chunk.
+
+    ``value`` = complete fp32 dlogit of the column (see ``_complete_label_dlogits``). Returns int32
+    rows, int32 cols, fp32 values sorted by chunk and the host list of per-chunk ``[start, end)`` offsets.
+    """
+    num_tokens, topk = labels.shape
+    dedup_cols, dedup_vals = _dedup_label_rows(
+        labels, grad_logprobs, target_logits, vocab_start, vocab_size, temperature, softcap, row_stats
+    )
     keep = dedup_cols < vocab_size
     chunk_id = torch.where(keep, dedup_cols // vocab_chunk, num_chunks).reshape(-1)
     sorted_chunk, perm = torch.sort(chunk_id)
@@ -307,27 +347,17 @@ def _build_label_scatter_entries(
     return rows, cols, vals, offsets
 
 
-def _build_label_scatter_rows(labels, grad_logprobs, target_logits, vocab_start, vocab_size, temperature, softcap):
-    """Per-row deduplicated one-hot label entries, kept in the [M, topk] row layout.
+def _build_label_scatter_rows(
+    labels, grad_logprobs, target_logits, vocab_start, vocab_size, temperature, softcap, row_stats
+):
+    """Per-row deduplicated label-column entries, kept in the [M, topk] row layout.
 
-    Returns int32 local cols (``vocab_size`` marks unused / other-rank slots) and fp32 values, both
-    [M, topk] contiguous (same values as ``_build_label_scatter_entries`` without the chunk sort).
+    Returns int32 local cols (``vocab_size`` marks unused / other-rank slots) and fp32 complete
+    dlogits, both [M, topk] contiguous (same values as ``_build_label_scatter_entries`` without the chunk sort).
     """
-    local = labels - vocab_start
-    valid = (local >= 0) & (local < vocab_size)
-    local = torch.where(valid, local, vocab_size)
-    sorted_cols, order = torch.sort(local, dim=1)
-    vals = torch.gather(grad_logprobs, 1, order)
-    if softcap is not None:
-        t = torch.gather(target_logits, 1, order) * (temperature / softcap)
-        vals = vals * ((1.0 - t * t) / temperature)
-    else:
-        vals = vals * (1.0 / temperature)
-    head = torch.ones_like(sorted_cols, dtype=torch.bool)
-    torch.ne(sorted_cols[:, 1:], sorted_cols[:, :-1], out=head[:, 1:])
-    seg = torch.cumsum(head, dim=1) - 1
-    dedup_vals = torch.zeros_like(vals).scatter_add_(1, seg, vals)
-    dedup_cols = torch.full_like(sorted_cols, vocab_size).scatter_(1, seg, sorted_cols)
+    dedup_cols, dedup_vals = _dedup_label_rows(
+        labels, grad_logprobs, target_logits, vocab_start, vocab_size, temperature, softcap, row_stats
+    )
     return dedup_cols.to(torch.int32), dedup_vals
 
 
@@ -435,33 +465,19 @@ class LinearCrossEntropy(torch.autograd.Function):
             raise ValueError(f"gluon linear_cross_entropy requires hidden_size % 128 == 0, got {hidden_size}")
         inv_temperature = 1.0 / temperature
 
-        # 1) Target logits z(label) for every (row, k); labels outside this rank's vocab give 0.
-        # Large topk: captured from the fp32 logits tile in the mainloop epilogue (entries bucketed by
-        # (row tile, vocab tile) on the host); small topk: a separate gather-dot kernel.
+        # 1) Fused GEMM + per-(row, vocab tile) online-softmax partials. The target logits z(label) of
+        # every (row, k) are captured in the same epilogue from the same fp32 tile as the row max/sum
+        # (entries bucketed by (row tile, local vocab tile) on the host), so z_t <= max exactly; labels
+        # outside this rank's vocab shard keep 0 (the TP all_reduce SUM combines the shards).
         num_splits = (local_vocab_size + kernels.fwd_vocab_tile() - 1) // kernels.fwd_vocab_tile()
-        capture = None
-        if topk >= _FWD_CAPTURE_MIN_TOPK and tp_world_size == 1:
-            target_logits = torch.zeros((num_tokens, topk), dtype=torch.float32, device=hidden.device)
-            capture = _bucket_target_entries(
-                labels, local_vocab_size, kernels.fwd_row_tile(), kernels.fwd_vocab_tile(), num_splits
-            ) + (labels, target_logits)
-        else:
-            target_logits = torch.empty((num_tokens, topk), dtype=torch.float32, device=hidden.device)
-            kernels.linear_cross_entropy_fwd_target_logits(
-                local_vocab_size, hidden_size, topk, HAS_BIAS=has_bias, HAS_SOFTCAP=has_softcap
-            )(
-                hidden,
-                weight,
-                labels,
-                bias_fp32,
-                inv_temperature,
-                inv_softcap_val,
-                softcap_val,
-                vocab_start,
-                target_logits,
-            )
-
-        # 2) Fused GEMM + per-(row, vocab tile) online-softmax partials.
+        target_logits = torch.zeros((num_tokens, topk), dtype=torch.float32, device=hidden.device)
+        capture = _bucket_target_entries(
+            labels - vocab_start if vocab_start else labels,
+            local_vocab_size,
+            kernels.fwd_capture_row_tile(topk),
+            kernels.fwd_vocab_tile(),
+            num_splits,
+        ) + (labels, target_logits, vocab_start)
         partial_max = torch.empty((num_tokens, num_splits), dtype=torch.float32, device=hidden.device)
         partial_sum = torch.empty_like(partial_max)
         partial_weighted_sum = torch.empty_like(partial_max)
@@ -481,12 +497,13 @@ class LinearCrossEntropy(torch.autograd.Function):
         )
         del capture
 
-        # 3) Merge the splits (and the TP ranks).
+        # 2) Merge the splits (and the TP ranks) into (max, sum_exp, mean - max).
         logprobs = torch.empty_like(target_logits)
         entropy = torch.empty((num_tokens,), dtype=torch.float32, device=hidden.device)
-        lse = torch.empty_like(entropy)
-        mean_logits = torch.empty_like(entropy)
+        sum_exp = torch.empty_like(entropy)
+        mean_shift = torch.empty_like(entropy)
         if tp_world_size == 1:
+            max_logits = torch.empty_like(entropy)
             kernels.linear_cross_entropy_fwd_finalize_local(num_splits, topk)(
                 partial_max,
                 partial_sum,
@@ -494,8 +511,9 @@ class LinearCrossEntropy(torch.autograd.Function):
                 target_logits,
                 logprobs,
                 entropy,
-                lse,
-                mean_logits,
+                max_logits,
+                sum_exp,
+                mean_shift,
             )
         else:
             local_max = torch.empty((num_tokens,), dtype=torch.float32, device=hidden.device)
@@ -511,11 +529,12 @@ class LinearCrossEntropy(torch.autograd.Function):
                 local_max, global_max, local_sum, local_weighted_sum, target_logits, reduced
             )
             torch.distributed.all_reduce(reduced, op=torch.distributed.ReduceOp.SUM, group=dist_process_group)
-            kernels.linear_cross_entropy_fwd_finalize(topk)(global_max, reduced, logprobs, entropy, lse, mean_logits)
+            kernels.linear_cross_entropy_fwd_finalize(topk)(global_max, reduced, logprobs, entropy, sum_exp, mean_shift)
+            max_logits = global_max
         del partial_max, partial_sum, partial_weighted_sum
 
         ctx.set_materialize_grads(False)
-        ctx.save_for_backward(hidden, weight, labels, lse, mean_logits, bias_fp32, target_logits)
+        ctx.save_for_backward(hidden, weight, labels, max_logits, sum_exp, mean_shift, bias_fp32, target_logits)
         ctx.temperature = temperature
         ctx.dist_process_group = dist_process_group
         ctx.has_bias = has_bias
@@ -541,7 +560,7 @@ class LinearCrossEntropy(torch.autograd.Function):
         if grad_logprobs is None and grad_entropy is None:
             return None, None, None, None, None, None, None
 
-        hidden, weight, labels, lse, mean_logits, bias_fp32, target_logits = ctx.saved_tensors
+        hidden, weight, labels, max_logits, sum_exp, mean_shift, bias_fp32, target_logits = ctx.saved_tensors
         temperature = ctx.temperature
         dist_process_group = ctx.dist_process_group
         has_bias = ctx.has_bias
@@ -569,8 +588,8 @@ class LinearCrossEntropy(torch.autograd.Function):
             grad_logprobs = grad_logprobs.reshape(num_tokens, topk).float().contiguous()
             grad_logprobs_sum = grad_logprobs[:, 0].contiguous() if topk == 1 else grad_logprobs.sum(dim=-1)
         else:
-            grad_logprobs = lse  # not read
-            grad_logprobs_sum = lse  # not read
+            grad_logprobs = max_logits  # not read
+            grad_logprobs_sum = max_logits  # not read
         if has_entropy_grad:
             if grad_entropy.shape != ctx.original_hidden_shape[:-1]:
                 raise ValueError(
@@ -579,7 +598,7 @@ class LinearCrossEntropy(torch.autograd.Function):
                 )
             grad_entropy = grad_entropy.reshape(num_tokens).float().contiguous()
         else:
-            grad_entropy = lse  # not read
+            grad_entropy = max_logits  # not read
 
         block_n = kernels.bwd_vocab_tile()
         aligned_local_vocab_size = (local_vocab_size + block_n - 1) // block_n * block_n
@@ -640,10 +659,12 @@ class LinearCrossEntropy(torch.autograd.Function):
                 HAS_SOFTCAP=has_softcap,
                 DENSE_LABELS=dense_labels,
             )
+        # Label columns: complete fp32 dlogits stored over the dense bf16 values (see _complete_label_dlogits).
+        row_stats = (max_logits, sum_exp, mean_shift, grad_logprobs_sum, grad_entropy if has_entropy_grad else None)
         if sparse_labels and _SCATTER_ROWS:
             build = kernels.label_dedup_rows if _DEDUP_KERNEL else _build_label_scatter_rows
             scatter_cols, scatter_vals = build(
-                labels, grad_logprobs, target_logits, vocab_start, local_vocab_size, temperature, softcap
+                labels, grad_logprobs, target_logits, vocab_start, local_vocab_size, temperature, softcap, row_stats
             )
             scatter_rows_kernel = kernels.linear_cross_entropy_bwd_label_scatter_rows(topk)
         elif sparse_labels:
@@ -657,6 +678,7 @@ class LinearCrossEntropy(torch.autograd.Function):
                 num_chunks,
                 temperature,
                 softcap,
+                row_stats,
             )
             scatter_kernel = kernels.linear_cross_entropy_bwd_label_scatter()
         st.mark("prep")
@@ -753,8 +775,9 @@ class LinearCrossEntropy(torch.autograd.Function):
                         logits_view,
                         labels,
                         bias_fp32,
-                        lse,
-                        mean_logits,
+                        max_logits,
+                        sum_exp,
+                        mean_shift,
                         grad_logprobs,
                         grad_logprobs_sum,
                         grad_entropy,
@@ -772,8 +795,9 @@ class LinearCrossEntropy(torch.autograd.Function):
                     weight,
                     labels,
                     bias_fp32,
-                    lse,
-                    mean_logits,
+                    max_logits,
+                    sum_exp,
+                    mean_shift,
                     grad_logprobs,
                     grad_logprobs_sum,
                     grad_entropy,
