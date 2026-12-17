@@ -21,7 +21,7 @@ as separate (max, sum_exp, mean - max): logprobs = min(z_t - max, 0) - log(sum_e
 entropy = log(sum_exp) - (mean - max), never forming lse = max + log(sum_exp) (catastrophic fp32
 cancellation under large logit offsets). Full [M, V] logits are never materialized.
 
-Backward: per vocab chunk (16384 wide at large M, see ``_LARGE_M_VOCAB_CHUNK``), the Gluon kernel
+Backward: per vocab chunk (7168 wide at large M, see ``_LARGE_M_VOCAB_CHUNK``), the Gluon kernel
 recomputes the logits tile and writes bf16 dlogits into one reused [M, chunk] scratch; the one-hot
 label columns are then overwritten with their complete fp32 dlogit (one-hot term + softmax/entropy
 term from the forward target logit and the saved (max, sum_exp, mean - max)) by a per-row dedup +
@@ -47,11 +47,15 @@ def _env_flag(name: str, default: bool) -> bool:
     return default if v is None else v not in ("0", "", "false", "False")
 
 
-# Vocabulary chunk of the backward at large M (> 32768 tokens): 16384 = 64 x 256 dlogits tiles. Wider
-# chunks halve the per-chunk dH accumulator passes and launch overheads versus 7168 at the cost of a
-# larger bf16 dlogits scratch (M x chunk x 2 B; ~2 GiB at M=65536). Set VERL_LCE_GLUON_BWD_CHUNK=7168
-# for a lower-memory configuration.
-_LARGE_M_VOCAB_CHUNK = int(os.environ.get("VERL_LCE_GLUON_BWD_CHUNK", "16384"))
+# Vocabulary chunk of the backward at large M (> 32768 tokens): 7168 = 28 x 256 dlogits tiles. The bf16
+# dlogits scratch is M x chunk x 2 B. Default = the low-memory configuration (chunk 7168 together with
+# _DW_HT_COPY off), measured on MI350X at M=65536, V=129280, H=5120, topk 1 / 129:
+#   chunk 16384 + hidden^T copy (fastest):  7.32 / 7.54 GiB peak, 317.3 / 325.1 ms fwd+bwd
+#   chunk  7168, no hidden^T copy (default): 5.49 / 5.71 GiB peak, 325.5 / 330.6 ms (+2.6% / +1.7%)
+# i.e. -1.8 GiB at M=65536 (the saving scales with M). Set VERL_LCE_GLUON_BWD_CHUNK=16384 and
+# VERL_LCE_GLUON_DW_HT_COPY=1 for the faster, higher-memory configuration (keep them together: chunk 7168
+# with the hidden^T copy is ~9% slower).
+_LARGE_M_VOCAB_CHUNK = int(os.environ.get("VERL_LCE_GLUON_BWD_CHUNK", "7168"))
 # Accumulate dH in a transposed ([H, M]) fp32 buffer at large M: rocBLAS then runs
 # C^T += W^T . dlogits^T, ~15-30% faster than the row-major [M, H] accumulate on these shapes.
 _DH_TRANSPOSED_ACCUM = _env_flag("VERL_LCE_GLUON_DH_TRANSPOSED", False)
@@ -70,8 +74,9 @@ _LOGITS_ROCBLAS = _env_flag("VERL_LCE_GLUON_LOGITS_ROCBLAS", True)
 _DH_WT_COPY = _env_flag("VERL_LCE_GLUON_DH_WT_COPY", True)
 # Vendor logits GEMM reads its B operand from that transposed weight copy too.
 _LOGITS_FROM_WT = _env_flag("VERL_LCE_GLUON_LOGITS_FROM_WT", False)
-# dW = dlogits^T @ (hidden^T contiguous)^T.
-_DW_HT_COPY = _env_flag("VERL_LCE_GLUON_DW_HT_COPY", True)
+# dW = dlogits^T @ (hidden^T contiguous)^T at large M: an extra [H, M] bf16 copy of hidden (M x H x 2 B,
+# ~0.6 GiB at M=65536, H=5120). Off by default (see _LARGE_M_VOCAB_CHUNK for the measured trade-off).
+_DW_HT_COPY = _env_flag("VERL_LCE_GLUON_DW_HT_COPY", False)
 # dW GEMM through rocBLAS (else hipBLASLt).
 _DW_ROCBLAS = _env_flag("VERL_LCE_GLUON_DW_ROCBLAS", False)
 # dW of chunk i on a side stream (double-buffered dlogits) overlapping chunk i+1 recompute.
